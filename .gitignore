@@ -1,0 +1,24 @@
+/target
+**/*.rs.bk
+
+# Model weights & compiled shaders/binaries
+*.gguf
+*.safetensors
+*.bin
+*.ptx
+*.spv
+*.dll
+*.so
+*.dylib
+*.xcframework
+
+# Fuzzing & benchmarks
+/fuzz/artifacts
+/fuzz/corpus
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
