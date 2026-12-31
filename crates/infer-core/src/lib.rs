@@ -1,6 +1,7 @@
 //! Zero-dependency core types, safe GGUF loader, and backend trait.
 
 #![forbid(unsafe_code)]
+pub mod arena;
 pub mod gguf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
