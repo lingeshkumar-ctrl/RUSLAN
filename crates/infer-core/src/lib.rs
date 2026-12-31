@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 pub mod arena;
+pub mod config;
 pub mod gguf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
