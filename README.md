@@ -1,4 +1,4 @@
-# bare-infer
+# RUSLAN
 
 A zero-framework, memory-safe Rust LLM inference engine designed to scale from Core i3 CPUs and integrated graphics (Vulkan) up to dedicated GPUs (Vulkan / CUDA) and iOS (Metal).
 
