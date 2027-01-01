@@ -5,6 +5,10 @@ version = 4
 [[package]]
 name = "infer-cli"
 version = "0.1.0"
+dependencies = [
+ "infer-core",
+ "infer-mmap",
+]
 
 [[package]]
 name = "infer-core"
@@ -24,6 +28,10 @@ version = "0.1.0"
 
 [[package]]
 name = "infer-metal"
+version = "0.1.0"
+
+[[package]]
+name = "infer-mmap"
 version = "0.1.0"
 
 [[package]]

@@ -177,7 +177,7 @@ impl<'a> ArrayView<'a> {
             ));
         }
         Ok(I32ArrayIter {
-            chunks: self.raw.chunks_exact(4),
+            chunks: self.raw.as_chunks::<4>().0.iter(),
         })
     }
 
@@ -188,7 +188,7 @@ impl<'a> ArrayView<'a> {
             ));
         }
         Ok(F32ArrayIter {
-            chunks: self.raw.chunks_exact(4),
+            chunks: self.raw.as_chunks::<4>().0.iter(),
         })
     }
 }
@@ -243,7 +243,7 @@ impl<'a> Iterator for StrArrayIter<'a> {
 }
 
 pub struct I32ArrayIter<'a> {
-    chunks: core::slice::ChunksExact<'a, u8>,
+    chunks: core::slice::Iter<'a, [u8; 4]>,
 }
 
 impl Iterator for I32ArrayIter<'_> {
@@ -251,8 +251,7 @@ impl Iterator for I32ArrayIter<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let bytes = <[u8; 4]>::try_from(self.chunks.next()?).ok()?;
-        Some(i32::from_le_bytes(bytes))
+        self.chunks.next().map(|&bytes| i32::from_le_bytes(bytes))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -262,7 +261,7 @@ impl Iterator for I32ArrayIter<'_> {
 }
 
 pub struct F32ArrayIter<'a> {
-    chunks: core::slice::ChunksExact<'a, u8>,
+    chunks: core::slice::Iter<'a, [u8; 4]>,
 }
 
 impl Iterator for F32ArrayIter<'_> {
@@ -270,8 +269,9 @@ impl Iterator for F32ArrayIter<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let bytes = <[u8; 4]>::try_from(self.chunks.next()?).ok()?;
-        Some(f32::from_bits(u32::from_le_bytes(bytes)))
+        self.chunks
+            .next()
+            .map(|&bytes| f32::from_bits(u32::from_le_bytes(bytes)))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
