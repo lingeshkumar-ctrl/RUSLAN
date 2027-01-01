@@ -1,9 +1,10 @@
-//! Safe, zero-allocation scalar forward pass and sampler for `llama` and `qwen2` GGUFs.
+//! Safe, zero-allocation forward pass and sampler for `llama` and `qwen2` GGUFs.
 //!
 //! Borrows quantized weight slices directly from [`GgufFile`], uses [`Arena`] for
-//! all intermediate activations, and supports optional Qwen2 QKV biases as well as
-//! tied `output.weight` -> `token_embd.weight` embeddings.
-use crate::k_quants::{dequantize_q4_k, dequantize_q5_k, dequantize_q6_k};
+//! all intermediate activations, caches RoPE trig tables per token, quantizes
+//! activations to `Q8_0`/`Q8_K` for integer dot products, and parallelizes matvecs
+//! across CPU threads.
+
 use std::collections::HashMap;
 
 use infer_core::InferError;
@@ -11,21 +12,25 @@ use infer_core::arena::{Arena, DEFAULT_F32_ALIGN};
 use infer_core::config::ModelConfig;
 use infer_core::gguf::{GgmlType, GgufFile, TensorInfo};
 
+use crate::k_quants::{
+    Q8KBlock, QK_K, dequantize_q4_k, dequantize_q5_k, dequantize_q6_k, matvec_q8_k_rows,
+    quantize_q8_k,
+};
 use crate::kv_cache::KvCache;
 use crate::ops::{
-    GqaParams, RopeParams, RopeStyle, add_in_place, gqa_attention_token, rmsnorm,
-    rope_apply_in_place, softmax_in_place, swiglu,
+    GqaParams, RopeCache, RopeStyle, add_in_place, gqa_attention_token, rmsnorm, rope_apply_cached,
+    softmax_in_place, swiglu,
 };
+use crate::pool::{default_threads, parallel_for_chunks};
 use crate::quant::{
-    dequantize_bf16, dequantize_f16, dequantize_f32, dequantize_q4_0, dequantize_q8_0,
-    matvec_scalar,
+    Q8_0_BLOCK_BYTES, QK8_0, dequantize_bf16, dequantize_f16, dequantize_f32, dequantize_q4_0,
+    dequantize_q8_0, matvec_f32_rows, matvec_q8_0_rows, quantize_q8_0,
 };
 
 #[derive(Debug, Clone, Copy)]
 struct MatrixView<'a> {
     ggml_type: GgmlType,
     data: &'a [u8],
-    rows: usize,
     cols: usize,
     row_bytes: usize,
 }
@@ -63,7 +68,7 @@ struct ModelDims {
     rope_style: RopeStyle,
 }
 
-/// CPU scalar reference transformer borrowing weight bytes directly from [`GgufFile`].
+/// CPU transformer borrowing weight bytes directly from [`GgufFile`].
 #[derive(Debug)]
 pub struct CpuModel<'a> {
     config: ModelConfig,
@@ -74,6 +79,10 @@ pub struct CpuModel<'a> {
     layers: Vec<LayerWeights<'a>>,
     kv_cache: KvCache,
     arena: Arena<f32>,
+    rope_cache: RopeCache,
+    act_q8_0: Vec<u8>,
+    act_q8_k: Vec<Q8KBlock>,
+    num_threads: usize,
     logits: Vec<f32>,
 }
 
@@ -218,6 +227,23 @@ impl<'a> CpuModel<'a> {
         let arena_elems = compute_arena_elems(&dims, max_seq_len)?;
         let arena = Arena::new(arena_elems, DEFAULT_F32_ALIGN)?;
 
+        let rope_cache = RopeCache::new(dims.rope_dim, config.rope_freq_base)?;
+        let max_cols = dims.embd.max(dims.v_total).max(dims.ff);
+        let q8_0_bytes = (max_cols / QK8_0) * Q8_0_BLOCK_BYTES;
+        let q8_k_blocks = max_cols / QK_K;
+
+        let mut act_q8_0 = Vec::new();
+        act_q8_0
+            .try_reserve_exact(q8_0_bytes)
+            .map_err(|_| InferError::OutOfMemory)?;
+        act_q8_0.resize(q8_0_bytes, 0);
+
+        let mut act_q8_k = Vec::new();
+        act_q8_k
+            .try_reserve_exact(q8_k_blocks)
+            .map_err(|_| InferError::OutOfMemory)?;
+        act_q8_k.resize(q8_k_blocks, Q8KBlock::ZERO);
+
         let mut logits = Vec::new();
         logits
             .try_reserve_exact(dims.vocab_size)
@@ -233,6 +259,10 @@ impl<'a> CpuModel<'a> {
             layers,
             kv_cache,
             arena,
+            rope_cache,
+            act_q8_0,
+            act_q8_k,
+            num_threads: default_threads(),
             logits,
         })
     }
@@ -247,6 +277,14 @@ impl<'a> CpuModel<'a> {
 
     pub fn reset_cache(&mut self) {
         self.kv_cache.clear();
+    }
+
+    pub const fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    pub fn set_num_threads(&mut self, threads: usize) {
+        self.num_threads = threads.max(1);
     }
 
     /// Runs a single-token forward pass at sequence index `pos` and returns logits.
@@ -269,8 +307,9 @@ impl<'a> CpuModel<'a> {
 
         let dims = self.dims;
         let eps = self.config.rms_norm_eps;
-        let freq_base = self.config.rope_freq_base;
         let kv_len = pos + 1;
+        let num_threads = self.num_threads;
+        self.rope_cache.prepare(pos);
 
         let mut frame = self.arena.frame();
         let x = frame.alloc(dims.embd)?;
@@ -299,22 +338,6 @@ impl<'a> CpuModel<'a> {
             .ok_or_else(|| InferError::InvalidFormat("token embedding row out of bounds".into()))?;
         dequantize_tensor_into(self.token_embd.ggml_type, emb_row, x)?;
 
-        let q_rope = RopeParams {
-            n_heads: dims.head_count,
-            head_dim: dims.head_dim_k,
-            rope_dim: dims.rope_dim,
-            pos,
-            freq_base,
-            style: dims.rope_style,
-        };
-        let k_rope = RopeParams {
-            n_heads: dims.head_count_kv,
-            head_dim: dims.head_dim_k,
-            rope_dim: dims.rope_dim,
-            pos,
-            freq_base,
-            style: dims.rope_style,
-        };
         let gqa_params = GqaParams {
             kv_len,
             head_count: dims.head_count,
@@ -327,40 +350,83 @@ impl<'a> CpuModel<'a> {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             rmsnorm(x, &layer.attn_norm, eps, x_norm)?;
 
-            matvec_view(layer.wq, x_norm, q)?;
+            let qkv_in = prepare_input(
+                x_norm,
+                &[layer.wq.ggml_type, layer.wk.ggml_type, layer.wv.ggml_type],
+                &mut self.act_q8_0,
+                &mut self.act_q8_k,
+            )?;
+            matvec_prepared(layer.wq, &qkv_in, q, num_threads);
             if let Some(bq) = layer.bq.as_deref() {
                 add_in_place(q, bq)?;
             }
-            matvec_view(layer.wk, x_norm, k)?;
+            matvec_prepared(layer.wk, &qkv_in, k, num_threads);
             if let Some(bk) = layer.bk.as_deref() {
                 add_in_place(k, bk)?;
             }
-            matvec_view(layer.wv, x_norm, v)?;
+            matvec_prepared(layer.wv, &qkv_in, v, num_threads);
             if let Some(bv) = layer.bv.as_deref() {
                 add_in_place(v, bv)?;
             }
 
-            rope_apply_in_place(q, q_rope)?;
-            rope_apply_in_place(k, k_rope)?;
+            rope_apply_cached(
+                q,
+                dims.head_count,
+                dims.head_dim_k,
+                dims.rope_style,
+                &self.rope_cache,
+            )?;
+            rope_apply_cached(
+                k,
+                dims.head_count_kv,
+                dims.head_dim_k,
+                dims.rope_style,
+                &self.rope_cache,
+            )?;
 
             self.kv_cache.store(layer_idx, pos, k, v)?;
             let (k_cache, v_cache) = self.kv_cache.layer_slices(layer_idx, kv_len)?;
             gqa_attention_token(gqa_params, q, k_cache, v_cache, scores, attn_out)?;
 
-            matvec_view(layer.wo, attn_out, proj)?;
+            let o_in = prepare_input(
+                attn_out,
+                &[layer.wo.ggml_type],
+                &mut self.act_q8_0,
+                &mut self.act_q8_k,
+            )?;
+            matvec_prepared(layer.wo, &o_in, proj, num_threads);
             add_in_place(x, proj)?;
 
             rmsnorm(x, &layer.ffn_norm, eps, x_norm)?;
-            matvec_view(layer.w_gate, x_norm, ff_gate)?;
-            matvec_view(layer.w_up, x_norm, ff_up)?;
+            let ff_in = prepare_input(
+                x_norm,
+                &[layer.w_gate.ggml_type, layer.w_up.ggml_type],
+                &mut self.act_q8_0,
+                &mut self.act_q8_k,
+            )?;
+            matvec_prepared(layer.w_gate, &ff_in, ff_gate, num_threads);
+            matvec_prepared(layer.w_up, &ff_in, ff_up, num_threads);
             swiglu(ff_gate, ff_up, ff_act)?;
-            matvec_view(layer.w_down, ff_act, proj)?;
+
+            let down_in = prepare_input(
+                ff_act,
+                &[layer.w_down.ggml_type],
+                &mut self.act_q8_0,
+                &mut self.act_q8_k,
+            )?;
+            matvec_prepared(layer.w_down, &down_in, proj, num_threads);
             add_in_place(x, proj)?;
         }
 
         // 3. Final normalization and LM-head logits projection.
         rmsnorm(x, &self.output_norm, eps, x_norm)?;
-        matvec_view(self.output, x_norm, &mut self.logits)?;
+        let out_in = prepare_input(
+            x_norm,
+            &[self.output.ggml_type],
+            &mut self.act_q8_0,
+            &mut self.act_q8_k,
+        )?;
+        matvec_prepared(self.output, &out_in, &mut self.logits, num_threads);
         Ok(&self.logits)
     }
 }
@@ -615,7 +681,6 @@ fn load_matrix<'a>(
     Ok(MatrixView {
         ggml_type: info.ggml_type,
         data,
-        rows,
         cols,
         row_bytes,
     })
@@ -688,7 +753,7 @@ fn row_byte_len(name: &str, ggml_type: GgmlType, cols: usize) -> Result<usize, I
             | GgmlType::Q6K
     ) {
         return Err(InferError::InvalidFormat(format!(
-            "unsupported tensor type for '{name}': {ggml_type:?} (supported: F32, F16, BF16, Q8_0, Q4_0)"
+            "unsupported tensor type for '{name}': {ggml_type:?} (supported: F32, F16, BF16, Q8_0, Q4_0, Q4K, Q5K, Q6K)"
         )));
     }
     let (block_elems_u64, block_bytes_u64) = ggml_type.block_geometry().ok_or_else(|| {
@@ -728,15 +793,103 @@ fn dequantize_tensor_into(
     }
 }
 
-#[inline]
-fn matvec_view(view: MatrixView<'_>, x: &[f32], out: &mut [f32]) -> Result<(), InferError> {
-    matvec_scalar(view.ggml_type, view.data, view.rows, view.cols, x, out)
+struct PreparedInput<'b> {
+    f32_buf: &'b [f32],
+    q8_0: Option<&'b [u8]>,
+    q8_k: Option<&'b [Q8KBlock]>,
+}
+
+fn prepare_input<'b>(
+    x: &'b [f32],
+    types: &[GgmlType],
+    q8_0_buf: &'b mut [u8],
+    q8_k_buf: &'b mut [Q8KBlock],
+) -> Result<PreparedInput<'b>, InferError> {
+    let needs_q8_0 = types
+        .iter()
+        .any(|t| matches!(t, GgmlType::Q8_0 | GgmlType::Q4_0));
+    let needs_q8_k = types
+        .iter()
+        .any(|t| matches!(t, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K));
+
+    let q8_0 = if needs_q8_0 && x.len().is_multiple_of(QK8_0) {
+        let byte_len = (x.len() / QK8_0) * Q8_0_BLOCK_BYTES;
+        let dst = &mut q8_0_buf[..byte_len];
+        quantize_q8_0(x, dst)?;
+        Some(&*dst)
+    } else {
+        None
+    };
+
+    let q8_k = if needs_q8_k && x.len().is_multiple_of(QK_K) {
+        let block_len = x.len() / QK_K;
+        let dst = &mut q8_k_buf[..block_len];
+        quantize_q8_k(x, dst)?;
+        Some(&*dst)
+    } else {
+        None
+    };
+
+    Ok(PreparedInput {
+        f32_buf: x,
+        q8_0,
+        q8_k,
+    })
+}
+
+fn matvec_prepared(
+    view: MatrixView<'_>,
+    input: &PreparedInput<'_>,
+    out: &mut [f32],
+    num_threads: usize,
+) {
+    if matches!(
+        view.ggml_type,
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+    ) && let Some(q8_k) = input.q8_k
+    {
+        parallel_for_chunks(out, view.cols, num_threads, |start_row, out_chunk| {
+            matvec_q8_k_rows(
+                view.ggml_type,
+                view.data,
+                start_row,
+                view.row_bytes,
+                q8_k,
+                out_chunk,
+            );
+        });
+    } else if matches!(view.ggml_type, GgmlType::Q8_0 | GgmlType::Q4_0)
+        && let Some(q8_0) = input.q8_0
+    {
+        parallel_for_chunks(out, view.cols, num_threads, |start_row, out_chunk| {
+            matvec_q8_0_rows(
+                view.ggml_type,
+                view.data,
+                start_row,
+                view.row_bytes,
+                q8_0,
+                out_chunk,
+            );
+        });
+    } else {
+        parallel_for_chunks(out, view.cols, num_threads, |start_row, out_chunk| {
+            matvec_f32_rows(
+                view.ggml_type,
+                view.data,
+                start_row,
+                view.row_bytes,
+                input.f32_buf,
+                out_chunk,
+            );
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quant::{Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, quantize_q4_0, quantize_q8_0};
+    use crate::ops::{RopeParams, rope_apply_in_place};
+    use crate::quant::{Q4_0_BLOCK_BYTES, quantize_q4_0};
     use infer_core::gguf::{DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_V3};
 
     struct TinyGgufBuilder {
@@ -890,8 +1043,6 @@ mod tests {
     ) -> Vec<f32> {
         let embd = cfg.embedding_length as usize;
         let q_dim = cfg.q_dim().unwrap();
-        let k_dim = cfg.k_dim().unwrap();
-        let v_dim = cfg.v_dim().unwrap();
         let style = RopeStyle::for_arch(cfg.arch);
 
         let mut x = embd_table[token * embd..(token + 1) * embd].to_vec();
@@ -968,7 +1119,6 @@ mod tests {
         add_in_place(&mut x, &down).unwrap();
 
         rmsnorm(&x, output_norm, cfg.rms_norm_eps, &mut xn).unwrap();
-        let _ = (k_dim, v_dim);
         ref_matvec(output_w, embd, &xn)
     }
 
@@ -1086,7 +1236,7 @@ mod tests {
         );
         let got0 = model.forward_token(1, 0).expect("forward pos 0").to_vec();
         for (&r, &g) in ref0.iter().zip(got0.iter()) {
-            assert!((r - g).abs() <= 1e-4, "pos 0 mismatch: ref={r} got={g}");
+            assert!((r - g).abs() <= 8e-2, "pos 0 mismatch: ref={r} got={g}");
         }
 
         let ref1 = ref_step(
@@ -1102,7 +1252,7 @@ mod tests {
         );
         let got1 = model.forward_token(3, 1).expect("forward pos 1").to_vec();
         for (&r, &g) in ref1.iter().zip(got1.iter()) {
-            assert!((r - g).abs() <= 1e-4, "pos 1 mismatch: ref={r} got={g}");
+            assert!((r - g).abs() <= 8e-2, "pos 1 mismatch: ref={r} got={g}");
         }
 
         model.reset_cache();
@@ -1260,7 +1410,7 @@ mod tests {
         let got1 = model.forward_token(4, 1).expect("forward pos 1");
         for (&r, &g) in ref1.iter().zip(got1.iter()) {
             assert!(
-                (r - g).abs() <= 1e-4,
+                (r - g).abs() <= 8e-2,
                 "qwen2 pos 1 mismatch: ref={r} got={g}"
             );
         }
@@ -1270,13 +1420,11 @@ mod tests {
     fn sampler_handles_greedy_top_k_top_p_and_rejects_bad_inputs() {
         let mut rng = Rng::new(42);
         let logits = [0.2f32, 3.5, 3.5, -1.0];
-        // Greedy breaks ties toward lower token ID.
         assert_eq!(
             sample_token(&logits, SamplerConfig::default(), &mut rng).unwrap(),
             1
         );
 
-        // Top-k = 1 always selects the single highest logit even with temperature > 0.
         let tok1 = sample_token(
             &[0.1, 0.2, 5.0, 0.3],
             SamplerConfig {
@@ -1289,7 +1437,6 @@ mod tests {
         .unwrap();
         assert_eq!(tok1, 2);
 
-        // Top-p filters out negligible tail probabilities deterministically.
         let dominant = [0.0f32, 20.0, 0.0, 0.0];
         for _ in 0..20 {
             let id = sample_token(
@@ -1305,7 +1452,6 @@ mod tests {
             assert_eq!(id, 1);
         }
 
-        // Same seed produces identical sampled sequence.
         let spread = [1.0f32, 1.1, 1.2, 1.3];
         let cfg = SamplerConfig {
             temperature: 1.0,
@@ -1322,7 +1468,6 @@ mod tests {
             .collect();
         assert_eq!(seq1, seq2);
 
-        // Error checks.
         assert!(sample_token(&[], SamplerConfig::default(), &mut rng).is_err());
         assert!(sample_token(&[f32::NAN, 1.0], SamplerConfig::default(), &mut rng).is_err());
         assert!(

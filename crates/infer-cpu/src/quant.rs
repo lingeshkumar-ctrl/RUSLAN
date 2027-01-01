@@ -3,7 +3,10 @@
 //! Serves as the numerical ground truth for `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0`
 //! before layering in `AVX2`/`FMA` and `NEON` SIMD backends.
 
-use crate::k_quants::{vec_dot_q4_k_f32, vec_dot_q5_k_f32, vec_dot_q6_k_f32};
+use crate::k_quants::{
+    vec_dot_q4_k_f32, vec_dot_q4_k_f32_raw, vec_dot_q5_k_f32, vec_dot_q5_k_f32_raw,
+    vec_dot_q6_k_f32, vec_dot_q6_k_f32_raw,
+};
 use infer_core::InferError;
 use infer_core::gguf::GgmlType;
 
@@ -645,6 +648,147 @@ pub fn matvec_scalar(
         *dst = dot_fn(&weights[start..start + row_bytes], x)?;
     }
     Ok(())
+}
+
+/// Dispatches a pre-validated contiguous row range with `f32` activations.
+pub fn matvec_f32_rows(
+    ggml_type: GgmlType,
+    weights: &[u8],
+    start_row: usize,
+    row_bytes: usize,
+    x: &[f32],
+    out: &mut [f32],
+) {
+    let start = start_row * row_bytes;
+    let slice = &weights[start..start + out.len() * row_bytes];
+    match ggml_type {
+        GgmlType::F32 => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_f32_bytes_raw(row, x);
+            }
+        }
+        GgmlType::F16 => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_f16_f32(row, x).expect("validated F16 row");
+            }
+        }
+        GgmlType::BF16 => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_bf16_f32(row, x).expect("validated BF16 row");
+            }
+        }
+        GgmlType::Q8_0 => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_q8_0_f32(row, x).expect("validated Q8_0 row");
+            }
+        }
+        GgmlType::Q4_0 => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_q4_0_f32(row, x).expect("validated Q4_0 row");
+            }
+        }
+        GgmlType::Q4K => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_q4_k_f32_raw(row, x);
+            }
+        }
+        GgmlType::Q5K => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_q5_k_f32_raw(row, x);
+            }
+        }
+        GgmlType::Q6K => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_q6_k_f32_raw(row, x);
+            }
+        }
+        other => unreachable!("unsupported matvec_f32_rows type: {other:?}"),
+    }
+}
+
+/// Dispatches a pre-validated contiguous row range for `Q8_0`/`Q4_0` with `Q8_0` activations.
+pub fn matvec_q8_0_rows(
+    ggml_type: GgmlType,
+    weights: &[u8],
+    start_row: usize,
+    row_bytes: usize,
+    x_q8: &[u8],
+    out: &mut [f32],
+) {
+    let start = start_row * row_bytes;
+    let slice = &weights[start..start + out.len() * row_bytes];
+    match ggml_type {
+        GgmlType::Q8_0 => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_q8_0_q8_0_raw(row, x_q8);
+            }
+        }
+        GgmlType::Q4_0 => {
+            for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                *dst = vec_dot_q4_0_q8_0_raw(row, x_q8);
+            }
+        }
+        other => unreachable!("unsupported matvec_q8_0_rows type: {other:?}"),
+    }
+}
+
+#[inline]
+fn vec_dot_f32_bytes_raw(a_f32: &[u8], b: &[f32]) -> f32 {
+    let (a4, a_rem) = a_f32.as_chunks::<16>();
+    let (b4, b_rem) = b.as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (bytes, y) in a4.iter().zip(b4.iter()) {
+        s0 += f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) * y[0];
+        s1 += f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) * y[1];
+        s2 += f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) * y[2];
+        s3 += f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) * y[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (bytes, &y) in a_rem.as_chunks::<4>().0.iter().zip(b_rem.iter()) {
+        sum += f32::from_le_bytes(*bytes) * y;
+    }
+    sum
+}
+
+#[inline]
+fn vec_dot_q8_0_q8_0_raw(a_q8: &[u8], b_q8: &[u8]) -> f32 {
+    let (a_blocks, _) = a_q8.as_chunks::<Q8_0_BLOCK_BYTES>();
+    let (b_blocks, _) = b_q8.as_chunks::<Q8_0_BLOCK_BYTES>();
+    let mut sumf = 0.0f32;
+    for (ab, bb) in a_blocks.iter().zip(b_blocks.iter()) {
+        let da = f16_to_f32(u16::from_le_bytes([ab[0], ab[1]]));
+        let db = f16_to_f32(u16::from_le_bytes([bb[0], bb[1]]));
+        let (a4, _) = ab[2..].as_chunks::<4>();
+        let (b4, _) = bb[2..].as_chunks::<4>();
+        let (mut s0, mut s1, mut s2, mut s3) = (0i32, 0i32, 0i32, 0i32);
+        for (qa, qb) in a4.iter().zip(b4.iter()) {
+            s0 += i32::from(i8::from_le_bytes([qa[0]])) * i32::from(i8::from_le_bytes([qb[0]]));
+            s1 += i32::from(i8::from_le_bytes([qa[1]])) * i32::from(i8::from_le_bytes([qb[1]]));
+            s2 += i32::from(i8::from_le_bytes([qa[2]])) * i32::from(i8::from_le_bytes([qb[2]]));
+            s3 += i32::from(i8::from_le_bytes([qa[3]])) * i32::from(i8::from_le_bytes([qb[3]]));
+        }
+        sumf += (((s0 + s1) + (s2 + s3)) as f32) * (da * db);
+    }
+    sumf
+}
+
+#[inline]
+fn vec_dot_q4_0_q8_0_raw(q4_bytes: &[u8], q8_bytes: &[u8]) -> f32 {
+    let (q4_blocks, _) = q4_bytes.as_chunks::<Q4_0_BLOCK_BYTES>();
+    let (q8_blocks, _) = q8_bytes.as_chunks::<Q8_0_BLOCK_BYTES>();
+    let mut sumf = 0.0f32;
+    for (q4, q8) in q4_blocks.iter().zip(q8_blocks.iter()) {
+        let d4 = f16_to_f32(u16::from_le_bytes([q4[0], q4[1]]));
+        let d8 = f16_to_f32(u16::from_le_bytes([q8[0], q8[1]]));
+        let (q8_lo, q8_hi) = (&q8[2..18], &q8[18..34]);
+        let (mut s_lo, mut s_hi) = (0i32, 0i32);
+        for ((&packed, &y0), &y1) in q4[2..].iter().zip(q8_lo.iter()).zip(q8_hi.iter()) {
+            s_lo += (i32::from(packed & 0x0F) - 8) * i32::from(i8::from_le_bytes([y0]));
+            s_hi += (i32::from(packed >> 4) - 8) * i32::from(i8::from_le_bytes([y1]));
+        }
+        sumf += ((s_lo + s_hi) as f32) * (d4 * d8);
+    }
+    sumf
 }
 
 #[cfg(test)]

@@ -382,6 +382,120 @@ pub fn gqa_attention_token(
     Ok(())
 }
 
+/// Precomputed RoPE inverse frequencies and per-position `(cos, sin)` tables.
+///
+/// Reuses one `cos`/`sin` pass across all transformer layers and attention heads.
+#[derive(Debug, Clone)]
+pub struct RopeCache {
+    rope_dim: usize,
+    inv_freq: Vec<f64>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    prepared_pos: usize,
+}
+
+impl RopeCache {
+    pub fn new(rope_dim: usize, freq_base: f32) -> Result<Self, InferError> {
+        if rope_dim == 0 || !rope_dim.is_multiple_of(2) {
+            return Err(InferError::InvalidFormat(format!(
+                "rope_dim ({rope_dim}) must be even and > 0"
+            )));
+        }
+        if !freq_base.is_finite() || freq_base <= 0.0 {
+            return Err(InferError::InvalidFormat(format!(
+                "rope freq_base ({freq_base}) must be finite and > 0"
+            )));
+        }
+        let half = rope_dim / 2;
+        let base_f64 = f64::from(freq_base);
+        let rope_dim_f64 = rope_dim as f64;
+        let inv_freq = (0..half)
+            .map(|i| base_f64.powf(-((2 * i) as f64) / rope_dim_f64))
+            .collect();
+        Ok(Self {
+            rope_dim,
+            inv_freq,
+            cos: vec![1.0; half],
+            sin: vec![0.0; half],
+            prepared_pos: 0,
+        })
+    }
+
+    pub fn prepare(&mut self, pos: usize) {
+        if self.prepared_pos == pos {
+            return;
+        }
+        let pos_f64 = pos as f64;
+        for ((&inv, c), s) in self
+            .inv_freq
+            .iter()
+            .zip(self.cos.iter_mut())
+            .zip(self.sin.iter_mut())
+        {
+            let theta = pos_f64 * inv;
+            *c = theta.cos() as f32;
+            *s = theta.sin() as f32;
+        }
+        self.prepared_pos = pos;
+    }
+}
+
+/// Applies RoPE in place using precomputed `cos`/`sin` tables from [`RopeCache`].
+pub fn rope_apply_cached(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    style: RopeStyle,
+    cache: &RopeCache,
+) -> Result<(), InferError> {
+    if cache.rope_dim > head_dim {
+        return Err(InferError::InvalidFormat(format!(
+            "rope_dim ({}) > head_dim ({head_dim})",
+            cache.rope_dim
+        )));
+    }
+    let expected = n_heads
+        .checked_mul(head_dim)
+        .ok_or(InferError::ArithmeticOverflow)?;
+    if x.len() != expected {
+        return Err(InferError::InvalidFormat(format!(
+            "rope buffer length ({}) != expected ({expected})",
+            x.len()
+        )));
+    }
+    if cache.prepared_pos == 0 {
+        return Ok(());
+    }
+
+    for head in x.chunks_exact_mut(head_dim) {
+        let active = &mut head[..cache.rope_dim];
+        match style {
+            RopeStyle::Normal => {
+                let (pairs, _) = active.as_chunks_mut::<2>();
+                for ((pair, &c), &s) in pairs.iter_mut().zip(&cache.cos).zip(&cache.sin) {
+                    let (x0, x1) = (pair[0], pair[1]);
+                    pair[0] = x0 * c - x1 * s;
+                    pair[1] = x0 * s + x1 * c;
+                }
+            }
+            RopeStyle::Neox => {
+                let (lo, hi) = active.split_at_mut(cache.rope_dim / 2);
+                for (((x0, x1), &c), &s) in lo
+                    .iter_mut()
+                    .zip(hi.iter_mut())
+                    .zip(&cache.cos)
+                    .zip(&cache.sin)
+                {
+                    let (v0, v1) = (*x0, *x1);
+                    *x0 = v0 * c - v1 * s;
+                    *x1 = v0 * s + v1 * c;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
