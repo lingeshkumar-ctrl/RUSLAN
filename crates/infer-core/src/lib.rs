@@ -4,6 +4,7 @@
 pub mod arena;
 pub mod config;
 pub mod gguf;
+pub mod tokenizer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {

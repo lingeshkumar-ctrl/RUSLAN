@@ -2,7 +2,8 @@
 //!
 //! Defends against malformed or adversarial model files by validating all counts,
 //! lengths, nesting depth, alignment rules, duplicate identifiers, and non-overlapping
-//! tensor byte ranges before slicing into tensor data.
+//! tensor byte ranges before slicing into tensor data. Metadata arrays are validated
+//! in place and exposed as zero-allocation [`ArrayView`] slices.
 
 use std::collections::HashSet;
 
@@ -131,6 +132,152 @@ impl MetadataValueType {
             Self::Array => 12,
         }
     }
+
+    const fn fixed_byte_len(self) -> Option<usize> {
+        match self {
+            Self::Uint8 | Self::Int8 | Self::Bool => Some(1),
+            Self::Uint16 | Self::Int16 => Some(2),
+            Self::Uint32 | Self::Int32 | Self::Float32 => Some(4),
+            Self::Uint64 | Self::Int64 | Self::Float64 => Some(8),
+            Self::String | Self::Array => None,
+        }
+    }
+}
+
+/// Zero-copy view over a GGUF metadata array backed directly by the input slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrayView<'a> {
+    pub elem_type: MetadataValueType,
+    pub len: usize,
+    raw: &'a [u8],
+}
+
+impl<'a> ArrayView<'a> {
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn iter_str(&self) -> Result<StrArrayIter<'a>, InferError> {
+        if self.elem_type != MetadataValueType::String {
+            return Err(InferError::InvalidFormat(
+                "metadata array is not a string array".into(),
+            ));
+        }
+        Ok(StrArrayIter {
+            raw: self.raw,
+            pos: 0,
+            remaining: self.len,
+        })
+    }
+
+    pub fn iter_i32(&self) -> Result<I32ArrayIter<'a>, InferError> {
+        if self.elem_type != MetadataValueType::Int32 {
+            return Err(InferError::InvalidFormat(
+                "metadata array is not an int32 array".into(),
+            ));
+        }
+        Ok(I32ArrayIter {
+            chunks: self.raw.chunks_exact(4),
+        })
+    }
+
+    pub fn iter_f32(&self) -> Result<F32ArrayIter<'a>, InferError> {
+        if self.elem_type != MetadataValueType::Float32 {
+            return Err(InferError::InvalidFormat(
+                "metadata array is not a float32 array".into(),
+            ));
+        }
+        Ok(F32ArrayIter {
+            chunks: self.raw.chunks_exact(4),
+        })
+    }
+}
+
+pub struct StrArrayIter<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    remaining: usize,
+}
+
+impl<'a> Iterator for StrArrayIter<'a> {
+    type Item = Result<&'a str, InferError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let Some(len_end) = self.pos.checked_add(8) else {
+            return Some(Err(InferError::ArithmeticOverflow));
+        };
+        let Some(len_bytes) = self
+            .raw
+            .get(self.pos..len_end)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        else {
+            return Some(Err(InferError::InvalidFormat(
+                "truncated string length in array".into(),
+            )));
+        };
+        let Ok(len) = usize::try_from(u64::from_le_bytes(len_bytes)) else {
+            return Some(Err(InferError::ArithmeticOverflow));
+        };
+        let Some(str_end) = len_end.checked_add(len) else {
+            return Some(Err(InferError::ArithmeticOverflow));
+        };
+        let Some(bytes) = self.raw.get(len_end..str_end) else {
+            return Some(Err(InferError::InvalidFormat(
+                "truncated string bytes in array".into(),
+            )));
+        };
+        self.pos = str_end;
+        Some(
+            core::str::from_utf8(bytes)
+                .map_err(|_| InferError::InvalidFormat("invalid UTF-8 string in array".into())),
+        )
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+pub struct I32ArrayIter<'a> {
+    chunks: core::slice::ChunksExact<'a, u8>,
+}
+
+impl Iterator for I32ArrayIter<'_> {
+    type Item = i32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = <[u8; 4]>::try_from(self.chunks.next()?).ok()?;
+        Some(i32::from_le_bytes(bytes))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.chunks.len();
+        (n, Some(n))
+    }
+}
+
+pub struct F32ArrayIter<'a> {
+    chunks: core::slice::ChunksExact<'a, u8>,
+}
+
+impl Iterator for F32ArrayIter<'_> {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = <[u8; 4]>::try_from(self.chunks.next()?).ok()?;
+        Some(f32::from_bits(u32::from_le_bytes(bytes)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.chunks.len();
+        (n, Some(n))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,10 +291,7 @@ pub enum MetadataValue<'a> {
     Float32(f32),
     Bool(bool),
     String(&'a str),
-    Array {
-        elem_type: MetadataValueType,
-        items: Vec<MetadataValue<'a>>,
-    },
+    Array(ArrayView<'a>),
     Uint64(u64),
     Int64(i64),
     Float64(f64),
@@ -481,30 +625,62 @@ fn read_value<'a>(
         MetadataValueType::Uint64 => Ok(MetadataValue::Uint64(r.read_u64()?)),
         MetadataValueType::Int64 => Ok(MetadataValue::Int64(r.read_i64()?)),
         MetadataValueType::Float64 => Ok(MetadataValue::Float64(r.read_f64()?)),
-        MetadataValueType::Array => {
-            if depth >= MAX_ARRAY_DEPTH {
-                return Err(InferError::InvalidFormat(
-                    "metadata array nesting exceeds maximum depth".into(),
-                ));
-            }
-            let elem_type = MetadataValueType::from_u32(r.read_u32()?)?;
-            let count = r.read_u64()?;
-            let cap = usize::try_from(count).map_err(|_| InferError::ArithmeticOverflow)?;
-            if cap > r.remaining() / elem_type.min_encoded_bytes() {
-                return Err(InferError::InvalidFormat(format!(
-                    "array length ({count}) exceeds remaining bytes"
-                )));
-            }
-            let mut items = Vec::new();
-            items
-                .try_reserve_exact(cap)
-                .map_err(|_| InferError::OutOfMemory)?;
-            for _ in 0..cap {
-                items.push(read_value(r, elem_type, depth + 1)?);
-            }
-            Ok(MetadataValue::Array { elem_type, items })
-        }
+        MetadataValueType::Array => Ok(MetadataValue::Array(read_array_view(r, depth)?)),
     }
+}
+
+fn read_array_view<'a>(r: &mut Reader<'a>, depth: usize) -> Result<ArrayView<'a>, InferError> {
+    if depth >= MAX_ARRAY_DEPTH {
+        return Err(InferError::InvalidFormat(
+            "metadata array nesting exceeds maximum depth".into(),
+        ));
+    }
+    let elem_type = MetadataValueType::from_u32(r.read_u32()?)?;
+    let count = r.read_u64()?;
+    let len = usize::try_from(count).map_err(|_| InferError::ArithmeticOverflow)?;
+    if len > r.remaining() / elem_type.min_encoded_bytes() {
+        return Err(InferError::InvalidFormat(format!(
+            "array length ({count}) exceeds remaining bytes"
+        )));
+    }
+
+    let start = r.pos;
+    if let Some(elem_bytes) = elem_type.fixed_byte_len() {
+        let total_bytes = len
+            .checked_mul(elem_bytes)
+            .ok_or(InferError::ArithmeticOverflow)?;
+        let raw = r.take(total_bytes)?;
+        if elem_type == MetadataValueType::Bool && raw.iter().any(|&b| b > 1) {
+            return Err(InferError::InvalidFormat(
+                "invalid bool byte in array".into(),
+            ));
+        }
+        return Ok(ArrayView {
+            elem_type,
+            len,
+            raw,
+        });
+    }
+
+    match elem_type {
+        MetadataValueType::String => {
+            for _ in 0..len {
+                let _ = r.read_str()?;
+            }
+        }
+        MetadataValueType::Array => {
+            for _ in 0..len {
+                let _ = read_array_view(r, depth + 1)?;
+            }
+        }
+        _ => unreachable!("scalar types handled by fixed_byte_len"),
+    }
+
+    Ok(ArrayView {
+        elem_type,
+        len,
+        raw: &r.data[start..r.pos],
+    })
 }
 
 struct Reader<'a> {
@@ -657,6 +833,76 @@ mod tests {
         assert_eq!(
             gguf.tensor_bytes(&gguf.tensors[0]).unwrap().unwrap().len(),
             16
+        );
+    }
+
+    #[test]
+    fn parses_typed_array_views_and_rejects_invalid_bool_array() {
+        let mut buf = Vec::new();
+        push_header(&mut buf, 0, 3);
+
+        push_str(&mut buf, "strs");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        push_str(&mut buf, "hi");
+        push_str(&mut buf, "ok");
+
+        push_str(&mut buf, "ints");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        buf.extend_from_slice(&(-3i32).to_le_bytes());
+        buf.extend_from_slice(&42i32.to_le_bytes());
+
+        push_str(&mut buf, "floats");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        buf.extend_from_slice(&1.5f32.to_le_bytes());
+        buf.extend_from_slice(&(-2.0f32).to_le_bytes());
+
+        pad_to(&mut buf, DEFAULT_ALIGNMENT as usize);
+
+        let gguf = GgufFile::parse(&buf).expect("valid array views");
+        let Some(MetadataValue::Array(strs)) = gguf.get_metadata("strs") else {
+            panic!("expected string array");
+        };
+        let parsed_strs: Vec<&str> = strs
+            .iter_str()
+            .expect("str iter")
+            .collect::<Result<_, _>>()
+            .expect("valid strs");
+        assert_eq!(parsed_strs, vec!["hi", "ok"]);
+        assert!(strs.iter_i32().is_err());
+
+        let Some(MetadataValue::Array(ints)) = gguf.get_metadata("ints") else {
+            panic!("expected i32 array");
+        };
+        assert_eq!(
+            ints.iter_i32().expect("i32 iter").collect::<Vec<_>>(),
+            vec![-3, 42]
+        );
+
+        let Some(MetadataValue::Array(floats)) = gguf.get_metadata("floats") else {
+            panic!("expected f32 array");
+        };
+        assert_eq!(
+            floats.iter_f32().expect("f32 iter").collect::<Vec<_>>(),
+            vec![1.5, -2.0]
+        );
+
+        let mut bad_bool = Vec::new();
+        push_header(&mut bad_bool, 0, 1);
+        push_str(&mut bad_bool, "flags");
+        bad_bool.extend_from_slice(&9u32.to_le_bytes());
+        bad_bool.extend_from_slice(&7u32.to_le_bytes());
+        bad_bool.extend_from_slice(&2u64.to_le_bytes());
+        bad_bool.extend_from_slice(&[0u8, 2u8]);
+        let err = GgufFile::parse(&bad_bool).expect_err("invalid bool in array must fail");
+        assert!(
+            matches!(&err, InferError::InvalidFormat(msg) if msg.contains("bool")),
+            "unexpected error: {err:?}"
         );
     }
 

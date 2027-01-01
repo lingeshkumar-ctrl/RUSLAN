@@ -262,16 +262,13 @@ fn optional_positive_f32(gguf: &GgufFile<'_>, key: &str) -> Result<Option<f32>, 
 
 fn vocab_len_from_tokenizer(gguf: &GgufFile<'_>) -> Result<u32, InferError> {
     match gguf.get_metadata("tokenizer.ggml.tokens") {
-        Some(MetadataValue::Array {
-            elem_type: MetadataValueType::String,
-            items,
-        }) => {
-            if items.is_empty() {
+        Some(MetadataValue::Array(arr)) if arr.elem_type == MetadataValueType::String => {
+            if arr.is_empty() {
                 return Err(InferError::InvalidFormat(
                     "tokenizer.ggml.tokens array must not be empty".into(),
                 ));
             }
-            u32::try_from(items.len()).map_err(|_| InferError::ArithmeticOverflow)
+            u32::try_from(arr.len).map_err(|_| InferError::ArithmeticOverflow)
         }
         Some(_) => Err(InferError::InvalidFormat(
             "tokenizer.ggml.tokens must be a string array".into(),
