@@ -1,32 +1,28 @@
-use std::env;
+//! RUSLAN command-line tool: `inspect`, `self-bench`, and `run`.
+
+mod run;
+
 use std::fs;
-use std::hint::black_box;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use infer_core::config::ModelConfig;
-use infer_core::gguf::{GgufFile, DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_V3};
+use infer_core::gguf::{DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_V3, GgufFile};
 use infer_core::tokenizer::Tokenizer;
 use infer_mmap::Mmap;
 
-const DEFAULT_PROMPT: &str = "The quick brown fox jumps over the lazy dog in Bengaluru!";
+const DEFAULT_BENCH_PROMPT: &str =
+    "The quick brown fox jumps over the lazy dog and benchmarks RUSLAN fast GGUF parsing.";
+
+const USAGE: &str = "usage:
+  infer-cli inspect <model.gguf> [--prompt TEXT] [--iters N]
+  infer-cli self-bench [--vocab N] [--tensors N] [--iters N] [--prompt TEXT]
+  infer-cli run <model.gguf> [--prompt TEXT] [--max-tokens N] [--max-ctx N] [--temp F] [--top-p F] [--top-k N] [--seed N] [--no-bos]";
 
 fn main() -> ExitCode {
-    if cfg!(debug_assertions) {
-        eprintln!(
-            "WARNING: debug build detected. Run with `cargo run --release -- ...` for accurate timings.\n"
-        );
-    }
-
-    let args: Vec<String> = env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
-        Some("inspect") => run_inspect(&args[1..]),
-        Some("self-bench") => run_self_bench(&args[1..]),
-        _ => Err(usage()),
-    };
-
-    match result {
+    let args: Vec<String> = std::env::args().collect();
+    match dispatch(&args[1..]) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -35,120 +31,183 @@ fn main() -> ExitCode {
     }
 }
 
-fn usage() -> String {
-    "usage:\n  infer-cli inspect <model.gguf> [--prompt TEXT] [--iters N]\n  infer-cli self-bench [--vocab N] [--tensors N] [--iters N] [--prompt TEXT]".into()
+#[allow(unsafe_code)]
+fn open_mmap(path: &Path) -> Result<Mmap, String> {
+    // SAFETY: Model file must not be mutated or truncated externally while mapped.
+    unsafe { Mmap::open(path) }.map_err(|e| format!("failed to mmap '{}': {e:?}", path.display()))
 }
 
-fn run_inspect(args: &[String]) -> Result<(), String> {
-    let path = args.first().ok_or_else(usage)?;
-    let prompt = find_flag_value(&args[1..], "--prompt").unwrap_or(DEFAULT_PROMPT);
-    let iters = parse_usize_flag(&args[1..], "--iters", 50)?;
-    bench_file(Path::new(path), prompt, iters)
+fn dispatch(args: &[String]) -> Result<(), String> {
+    let Some((cmd, rest)) = args.split_first() else {
+        return Err(USAGE.to_owned());
+    };
+
+    match cmd.as_str() {
+        "inspect" => {
+            let opts = parse_inspect_args(rest)?;
+            inspect_path(Path::new(&opts.model_path), &opts.prompt, opts.iters)
+        }
+        "self-bench" => {
+            let opts = parse_self_bench_args(rest)?;
+            run_self_bench(&opts)
+        }
+        "run" => {
+            let opts = run::parse_run_args(rest)?;
+            let mmap = open_mmap(Path::new(&opts.model_path))?;
+            run::run_from_bytes(mmap.as_bytes(), &opts)
+        }
+        _ => Err(USAGE.to_owned()),
+    }
 }
 
-fn run_self_bench(args: &[String]) -> Result<(), String> {
-    let vocab = parse_usize_flag(args, "--vocab", 32_768)?;
-    let tensors = parse_usize_flag(args, "--tensors", 256)?;
-    let iters = parse_usize_flag(args, "--iters", 100)?;
-    let prompt = find_flag_value(args, "--prompt").unwrap_or(DEFAULT_PROMPT);
+#[derive(Debug, PartialEq, Eq)]
+struct InspectArgs {
+    model_path: String,
+    prompt: String,
+    iters: usize,
+}
 
-    if vocab < 260 {
-        return Err("--vocab must be at least 260".into());
+fn parse_inspect_args(args: &[String]) -> Result<InspectArgs, String> {
+    let mut model_path: Option<String> = None;
+    let mut prompt = DEFAULT_BENCH_PROMPT.to_owned();
+    let mut iters = 200usize;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--prompt" => prompt = run::next_value(&mut iter, "--prompt")?.to_owned(),
+            "--iters" => iters = run::parse_value(&mut iter, "--iters")?,
+            other if other.starts_with("--") => {
+                return Err(format!("unknown flag for `inspect`: {other}"));
+            }
+            path => {
+                if model_path.is_some() {
+                    return Err(format!("unexpected extra positional argument: {path}"));
+                }
+                model_path = Some(path.to_owned());
+            }
+        }
     }
 
-    let path = temp_bench_path();
-    let build_start = Instant::now();
-    let bytes = build_synthetic_gguf(vocab, tensors);
-    fs::write(&path, &bytes).map_err(|e| format!("failed to write temp gguf: {e}"))?;
-    let gen_ms = build_start.elapsed().as_secs_f64() * 1_000.0;
-    println!(
-        "Generated synthetic GGUF: {} ({:.2} MiB, vocab={vocab}, tensors={tensors}) in {gen_ms:.2} ms\n",
-        path.display(),
-        bytes.len() as f64 / (1024.0 * 1024.0)
-    );
-
-    let res = bench_file(&path, prompt, iters);
-    let _ = fs::remove_file(&path);
-    res
-}
-
-fn bench_file(path: &Path, prompt: &str, iters: usize) -> Result<(), String> {
     if iters == 0 {
-        return Err("--iters must be >= 1".into());
+        return Err("--iters must be greater than 0".to_owned());
+    }
+    let model_path = model_path.ok_or_else(|| USAGE.to_owned())?;
+    Ok(InspectArgs {
+        model_path,
+        prompt,
+        iters,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SelfBenchArgs {
+    vocab: usize,
+    tensors: usize,
+    iters: usize,
+    prompt: String,
+}
+
+fn parse_self_bench_args(args: &[String]) -> Result<SelfBenchArgs, String> {
+    let mut vocab = 32_768usize;
+    let mut tensors = 256usize;
+    let mut iters = 200usize;
+    let mut prompt = DEFAULT_BENCH_PROMPT.to_owned();
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--vocab" => vocab = run::parse_value(&mut iter, "--vocab")?,
+            "--tensors" => tensors = run::parse_value(&mut iter, "--tensors")?,
+            "--iters" => iters = run::parse_value(&mut iter, "--iters")?,
+            "--prompt" => prompt = run::next_value(&mut iter, "--prompt")?.to_owned(),
+            other => return Err(format!("unknown flag for `self-bench`: {other}")),
+        }
     }
 
-    let total_start = Instant::now();
+    if vocab < 256 {
+        return Err("--vocab must be at least 256".to_owned());
+    }
+    if iters == 0 {
+        return Err("--iters must be greater than 0".to_owned());
+    }
+    Ok(SelfBenchArgs {
+        vocab,
+        tensors,
+        iters,
+        prompt,
+    })
+}
+
+fn run_self_bench(opts: &SelfBenchArgs) -> Result<(), String> {
+    let gen_start = Instant::now();
+    let payload = build_synthetic_gguf(opts.vocab, opts.tensors)?;
+    let temp_path =
+        std::env::temp_dir().join(format!("ruslan-self-bench-{}.gguf", std::process::id()));
+    fs::write(&temp_path, &payload)
+        .map_err(|e| format!("failed to write '{}': {e}", temp_path.display()))?;
+    let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "Generated synthetic GGUF: {} ({:.2} MiB, vocab={}, tensors={}) in {gen_ms:.2} ms",
+        temp_path.display(),
+        bytes_to_mib(payload.len() as u64),
+        opts.vocab,
+        opts.tensors
+    );
+    println!();
+
+    let result = inspect_path(&temp_path, &opts.prompt, opts.iters);
+    let _ = fs::remove_file(&temp_path);
+    result
+}
+
+fn inspect_path(path: &Path, prompt: &str, iters: usize) -> Result<(), String> {
+    let t_total = Instant::now();
 
     let t0 = Instant::now();
-    #[allow(unsafe_code)]
-    // SAFETY: Caller supplies a local static GGUF file not mutated during benchmarking.
-    let mmap = unsafe { Mmap::open(path) }.map_err(|e| format!("mmap open failed: {e}"))?;
-    let t_mmap = t0.elapsed();
+    let mmap = open_mmap(path)?;
+    let mmap_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let bytes = mmap.as_bytes();
 
     let t1 = Instant::now();
-    let gguf = GgufFile::parse(&mmap).map_err(|e| format!("gguf parse failed: {e:?}"))?;
-    let t_gguf = t1.elapsed();
+    let gguf = GgufFile::parse(bytes).map_err(|e| format!("gguf parse failed: {e:?}"))?;
+    let gguf_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
     let cfg = ModelConfig::from_gguf(&gguf).map_err(|e| format!("config parse failed: {e:?}"))?;
-    let t_cfg = t2.elapsed();
+    let cfg_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
     let t3 = Instant::now();
-    let tok = Tokenizer::from_gguf(&gguf).map_err(|e| format!("tokenizer build failed: {e:?}"))?;
-    let t_tok = t3.elapsed();
+    let tokenizer =
+        Tokenizer::from_gguf(&gguf).map_err(|e| format!("tokenizer load failed: {e:?}"))?;
+    let tok_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-    let t_total_load = total_start.elapsed();
+    let short_ctx = cfg.context_length.min(512);
+    let kv_short = cfg
+        .kv_cache_bytes(short_ctx, 2)
+        .map_err(|e| format!("kv size calc failed: {e:?}"))?;
+    let kv_full = cfg
+        .kv_cache_bytes(cfg.context_length, 2)
+        .map_err(|e| format!("kv size calc failed: {e:?}"))?;
 
-    // Warmup pass so caches and hash maps settle before timing.
-    let mut ids = Vec::with_capacity(prompt.len());
-    tok.encode_into(prompt, false, &mut ids)
-        .map_err(|e| format!("warmup encode failed: {e:?}"))?;
-    let decoded = tok
-        .decode(&ids)
-        .map_err(|e| format!("warmup decode failed: {e:?}"))?;
-    let roundtrip_ok = decoded == prompt;
-
-    let mut enc_samples = Vec::with_capacity(iters);
-    let mut dec_samples = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let s = Instant::now();
-        tok.encode_into(black_box(prompt), false, &mut ids)
-            .map_err(|e| format!("encode failed: {e:?}"))?;
-        black_box(&ids);
-        enc_samples.push(s.elapsed());
-
-        let d = Instant::now();
-        let text = tok
-            .decode(black_box(&ids))
-            .map_err(|e| format!("decode failed: {e:?}"))?;
-        black_box(text);
-        dec_samples.push(d.elapsed());
-    }
-
-    let (enc_min, enc_med, enc_p95) = summarize(&mut enc_samples);
-    let (dec_min, dec_med, dec_p95) = summarize(&mut dec_samples);
-    let tok_per_sec = if enc_med.as_secs_f64() > 0.0 {
-        ids.len() as f64 / enc_med.as_secs_f64()
-    } else {
-        0.0
-    };
-
-    let kv_512 = cfg
-        .kv_cache_bytes(512.min(cfg.context_length), 2)
-        .unwrap_or(0);
-    let kv_full = cfg.kv_cache_bytes(cfg.context_length, 2).unwrap_or(0);
+    let prompt_tokens = tokenizer
+        .encode(prompt, false)
+        .map_err(|e| format!("prompt encode failed: {e:?}"))?;
+    let decoded = tokenizer
+        .decode(&prompt_tokens)
+        .map_err(|e| format!("prompt decode failed: {e:?}"))?;
+    let roundtrip_exact = decoded == prompt;
 
     println!("=== Model Summary ===");
     println!("Arch:          {:?}", cfg.arch);
     println!(
         "Name:          {}",
-        cfg.name.as_deref().unwrap_or("(unnamed)")
+        cfg.name.as_deref().unwrap_or("unnamed")
     );
-    println!(
-        "File size:     {:.2} MiB",
-        mmap.len() as f64 / (1024.0 * 1024.0)
-    );
-    println!("Tensors:       {}", gguf.header.tensor_count);
+    println!("File size:     {:.2} MiB", bytes_to_mib(bytes.len() as u64));
+    println!("Tensors:       {}", gguf.tensors.len());
     println!(
         "Layers/Embd:   {} layers, {} embd, {}Q / {}KV heads, ctx={}",
         cfg.block_count,
@@ -159,207 +218,270 @@ fn bench_file(path: &Path, prompt: &str, iters: usize) -> Result<(), String> {
     );
     println!(
         "Tokenizer:     {:?}, vocab={}, merges={}",
-        tok.model,
-        tok.vocab_size(),
-        tok.merge_count()
+        tokenizer.model,
+        tokenizer.vocab_size(),
+        tokenizer.merge_count()
     );
     println!(
-        "KV-cache FP16: {:.2} MiB @ {} tok | {:.2} MiB @ {} tok",
-        kv_512 as f64 / (1024.0 * 1024.0),
-        512.min(cfg.context_length),
-        kv_full as f64 / (1024.0 * 1024.0),
+        "KV-cache FP16: {:.2} MiB @ {short_ctx} tok | {:.2} MiB @ {} tok",
+        bytes_to_mib(kv_short),
+        bytes_to_mib(kv_full),
         cfg.context_length
     );
     println!(
-        "Prompt check:  {} tokens, roundtrip_exact={roundtrip_ok}",
-        ids.len()
+        "Prompt check:  {} tokens, roundtrip_exact={roundtrip_exact}",
+        prompt_tokens.len()
     );
+    println!();
 
-    println!("\n=== Load Timings ===");
-    println!(
-        "mmap_open:       {:>8.3} ms",
-        t_mmap.as_secs_f64() * 1_000.0
-    );
-    println!(
-        "gguf_parse:      {:>8.3} ms",
-        t_gguf.as_secs_f64() * 1_000.0
-    );
-    println!("config_parse:    {:>8.3} ms", t_cfg.as_secs_f64() * 1_000.0);
-    println!("tokenizer_build: {:>8.3} ms", t_tok.as_secs_f64() * 1_000.0);
-    println!(
-        "total_load:      {:>8.3} ms",
-        t_total_load.as_secs_f64() * 1_000.0
-    );
+    println!("=== Load Timings ===");
+    println!("mmap_open:       {mmap_ms:8.3} ms");
+    println!("gguf_parse:      {gguf_ms:8.3} ms");
+    println!("config_parse:    {cfg_ms:8.3} ms");
+    println!("tokenizer_build: {tok_ms:8.3} ms");
+    println!("total_load:      {total_ms:8.3} ms");
+    println!();
 
-    println!("\n=== Tokenizer Timings ({iters} iters) ===");
-    println!(
-        "encode: min={:.1} us | p50={:.1} us | p95={:.1} us ({:.0} tok/s)",
-        enc_min.as_secs_f64() * 1_000_000.0,
-        enc_med.as_secs_f64() * 1_000_000.0,
-        enc_p95.as_secs_f64() * 1_000_000.0,
-        tok_per_sec
-    );
-    println!(
-        "decode: min={:.1} us | p50={:.1} us | p95={:.1} us",
-        dec_min.as_secs_f64() * 1_000_000.0,
-        dec_med.as_secs_f64() * 1_000_000.0,
-        dec_p95.as_secs_f64() * 1_000_000.0
-    );
+    let mut scratch_ids = Vec::with_capacity(prompt_tokens.len());
+    for _ in 0..5 {
+        tokenizer
+            .encode_into(prompt, false, &mut scratch_ids)
+            .map_err(|e| format!("encode warmup failed: {e:?}"))?;
+        let _ = tokenizer
+            .decode(&scratch_ids)
+            .map_err(|e| format!("decode warmup failed: {e:?}"))?;
+    }
 
-    // Drop mmap explicitly before the caller deletes temp files on Windows.
-    drop(tok);
-    drop(gguf);
-    drop(mmap);
+    let mut enc_us = Vec::with_capacity(iters);
+    let mut dec_us = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let te = Instant::now();
+        tokenizer
+            .encode_into(prompt, false, &mut scratch_ids)
+            .map_err(|e| format!("encode bench failed: {e:?}"))?;
+        enc_us.push(te.elapsed().as_secs_f64() * 1e6);
+
+        let td = Instant::now();
+        let _ = tokenizer
+            .decode(&scratch_ids)
+            .map_err(|e| format!("decode bench failed: {e:?}"))?;
+        dec_us.push(td.elapsed().as_secs_f64() * 1e6);
+    }
+
+    enc_us.sort_by(f64::total_cmp);
+    dec_us.sort_by(f64::total_cmp);
+
+    let enc_min = enc_us[0];
+    let enc_p50 = percentile(&enc_us, 50, 100);
+    let enc_p95 = percentile(&enc_us, 95, 100);
+    let enc_tps = if enc_p50 > 0.0 {
+        (prompt_tokens.len() as f64) / (enc_p50 * 1e-6)
+    } else {
+        0.0
+    };
+
+    let dec_min = dec_us[0];
+    let dec_p50 = percentile(&dec_us, 50, 100);
+    let dec_p95 = percentile(&dec_us, 95, 100);
+
+    println!("=== Tokenizer Timings ({iters} iters) ===");
+    println!(
+        "encode: min={enc_min:.1} us | p50={enc_p50:.1} us | p95={enc_p95:.1} us ({enc_tps:.0} tok/s)"
+    );
+    println!("decode: min={dec_min:.1} us | p50={dec_p50:.1} us | p95={dec_p95:.1} us");
     Ok(())
 }
 
-fn summarize(samples: &mut [Duration]) -> (Duration, Duration, Duration) {
-    samples.sort_unstable();
-    let min = samples[0];
-    let p50 = samples[samples.len() / 2];
-    let p95_idx = (samples.len() * 95) / 100;
-    let p95 = samples[p95_idx.min(samples.len() - 1)];
-    (min, p50, p95)
-}
-
-fn find_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
-}
-
-fn parse_usize_flag(args: &[String], flag: &str, default: usize) -> Result<usize, String> {
-    match find_flag_value(args, flag) {
-        Some(raw) => raw
-            .parse::<usize>()
-            .map_err(|_| format!("invalid integer for {flag}: '{raw}'")),
-        None => Ok(default),
-    }
-}
-
-fn temp_bench_path() -> PathBuf {
-    std::env::temp_dir().join(format!("ruslan-self-bench-{}.gguf", std::process::id()))
-}
-
-fn build_synthetic_gguf(vocab: usize, tensor_count: usize) -> Vec<u8> {
+fn build_synthetic_gguf(vocab: usize, tensor_count: usize) -> Result<Vec<u8>, String> {
+    let vocab_u32 = u32::try_from(vocab).map_err(|_| "vocab exceeds u32::MAX".to_owned())?;
     let mut tokens = Vec::with_capacity(vocab);
-    let mut token_types = Vec::with_capacity(vocab);
     let mut next_cp = 256u32;
-
     for b in 0..=u8::MAX {
-        if matches!(b, 33..=126 | 161..=172 | 174..=255) {
+        if is_gpt2_direct_byte(b) {
             tokens.push(char::from(b).to_string());
         } else {
-            tokens.push(char::from_u32(next_cp).unwrap().to_string());
+            let ch = char::from_u32(next_cp).expect("256..324 are valid Unicode scalar values");
+            tokens.push(ch.to_string());
             next_cp += 1;
         }
-        token_types.push(1i32);
     }
 
-    let max_pairs = 94 * 94;
-    let merge_count = (vocab - 258).min(max_pairs);
-    let mut merges = Vec::with_capacity(merge_count);
-
-    'outer: for a in 33u8..=126 {
-        for b in 33u8..=126 {
-            if merges.len() >= merge_count {
-                break 'outer;
+    let pair_budget = vocab - 256;
+    let mut merges = Vec::with_capacity(pair_budget.min(94 * 94));
+    'pairs: for b1 in 33u8..=126u8 {
+        for b2 in 33u8..=126u8 {
+            if merges.len() >= pair_budget {
+                break 'pairs;
             }
-            let ca = char::from(a);
-            let cb = char::from(b);
-            merges.push(format!("{ca} {cb}"));
-            tokens.push(format!("{ca}{cb}"));
-            token_types.push(1);
+            let c1 = char::from(b1);
+            let c2 = char::from(b2);
+            tokens.push(format!("{c1}{c2}"));
+            merges.push(format!("{c1} {c2}"));
+        }
+    }
+    while tokens.len() < vocab {
+        tokens.push(format!("tok_{}", tokens.len()));
+    }
+    let token_types = vec![1i32; vocab];
+
+    let mut b = BenchGguf::new();
+    b.kv_str("general.architecture", "llama");
+    b.kv_str("general.name", "RUSLAN-Synthetic-Bench");
+    b.kv_u32("llama.context_length", 2048);
+    b.kv_u32("llama.embedding_length", 512);
+    b.kv_u32("llama.block_count", 4);
+    b.kv_u32("llama.feed_forward_length", 1024);
+    b.kv_u32("llama.attention.head_count", 8);
+    b.kv_u32("llama.attention.head_count_kv", 4);
+    b.kv_u32("llama.vocab_size", vocab_u32);
+    b.kv_str("tokenizer.ggml.model", "gpt2");
+    b.kv_str_array("tokenizer.ggml.tokens", &tokens);
+    b.kv_i32_array("tokenizer.ggml.token_type", &token_types);
+    b.kv_str_array("tokenizer.ggml.merges", &merges);
+
+    let zeros = [0u8; 64]; // 16 F32 elements (aligned to 32 bytes)
+    for i in 0..tensor_count {
+        b.tensor_f32_1d(&format!("bench.t{i}"), 16, &zeros);
+    }
+    Ok(b.finish())
+}
+
+const fn is_gpt2_direct_byte(b: u8) -> bool {
+    matches!(b, 33..=126 | 161..=172 | 174..=255)
+}
+
+struct BenchGguf {
+    kvs: Vec<u8>,
+    kv_count: u64,
+    descs: Vec<u8>,
+    tensor_count: u64,
+    payload: Vec<u8>,
+}
+
+impl BenchGguf {
+    fn new() -> Self {
+        Self {
+            kvs: Vec::new(),
+            kv_count: 0,
+            descs: Vec::new(),
+            tensor_count: 0,
+            payload: Vec::new(),
         }
     }
 
-    let filler_count = vocab - 258 - merge_count;
-    for i in 0..filler_count {
-        tokens.push(format!("tok_{i}"));
-        token_types.push(1);
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
     }
 
-    let bos_id = tokens.len() as u32;
-    tokens.push("<|begin_of_text|>".into());
-    token_types.push(3);
-    let eos_id = tokens.len() as u32;
-    tokens.push("<|end_of_text|>".into());
-    token_types.push(3);
-
-    let mut buf = Vec::with_capacity(vocab * 24 + tensor_count * 192);
-    buf.extend_from_slice(&GGUF_MAGIC);
-    buf.extend_from_slice(&GGUF_VERSION_V3.to_le_bytes());
-    buf.extend_from_slice(&(tensor_count as u64).to_le_bytes());
-    buf.extend_from_slice(&16u64.to_le_bytes());
-
-    push_kv_str(&mut buf, "general.architecture", "llama");
-    push_kv_str(&mut buf, "general.name", "RUSLAN-Synthetic-Bench");
-    push_kv_u32(&mut buf, "general.alignment", DEFAULT_ALIGNMENT);
-    push_kv_u32(&mut buf, "llama.context_length", 2048);
-    push_kv_u32(&mut buf, "llama.embedding_length", 512);
-    push_kv_u32(&mut buf, "llama.block_count", 4);
-    push_kv_u32(&mut buf, "llama.feed_forward_length", 1024);
-    push_kv_u32(&mut buf, "llama.attention.head_count", 8);
-    push_kv_u32(&mut buf, "llama.attention.head_count_kv", 4);
-    push_kv_u32(&mut buf, "llama.vocab_size", vocab as u32);
-    push_kv_str(&mut buf, "tokenizer.ggml.model", "gpt2");
-    push_kv_str_array(&mut buf, "tokenizer.ggml.tokens", &tokens);
-    push_kv_i32_array(&mut buf, "tokenizer.ggml.token_type", &token_types);
-    push_kv_str_array(&mut buf, "tokenizer.ggml.merges", &merges);
-    push_kv_u32(&mut buf, "tokenizer.ggml.bos_token_id", bos_id);
-    push_kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", eos_id);
-
-    for i in 0..tensor_count {
-        let name = format!("blk.{i}.attn_norm.weight");
-        push_str(&mut buf, &name);
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&32u64.to_le_bytes()); // 32 * 4 = 128 bytes
-        buf.extend_from_slice(&0u32.to_le_bytes()); // F32
-        buf.extend_from_slice(&((i * 128) as u64).to_le_bytes());
+    fn kv_str(&mut self, key: &str, val: &str) {
+        Self::push_str(&mut self.kvs, key);
+        self.kvs.extend_from_slice(&8u32.to_le_bytes());
+        Self::push_str(&mut self.kvs, val);
+        self.kv_count += 1;
     }
 
-    let align = DEFAULT_ALIGNMENT as usize;
-    let rem = buf.len() % align;
-    if rem != 0 {
-        buf.resize(buf.len() + (align - rem), 0);
+    fn kv_u32(&mut self, key: &str, val: u32) {
+        Self::push_str(&mut self.kvs, key);
+        self.kvs.extend_from_slice(&4u32.to_le_bytes());
+        self.kvs.extend_from_slice(&val.to_le_bytes());
+        self.kv_count += 1;
     }
-    buf.resize(buf.len() + tensor_count * 128, 0);
-    buf
-}
 
-fn push_str(buf: &mut Vec<u8>, s: &str) {
-    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
-    buf.extend_from_slice(s.as_bytes());
-}
+    fn kv_str_array(&mut self, key: &str, items: &[String]) {
+        Self::push_str(&mut self.kvs, key);
+        self.kvs.extend_from_slice(&9u32.to_le_bytes());
+        self.kvs.extend_from_slice(&8u32.to_le_bytes());
+        self.kvs
+            .extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for s in items {
+            Self::push_str(&mut self.kvs, s);
+        }
+        self.kv_count += 1;
+    }
 
-fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
-    push_str(buf, k);
-    buf.extend_from_slice(&8u32.to_le_bytes());
-    push_str(buf, v);
-}
+    fn kv_i32_array(&mut self, key: &str, items: &[i32]) {
+        Self::push_str(&mut self.kvs, key);
+        self.kvs.extend_from_slice(&9u32.to_le_bytes());
+        self.kvs.extend_from_slice(&5u32.to_le_bytes());
+        self.kvs
+            .extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for v in items {
+            self.kvs.extend_from_slice(&v.to_le_bytes());
+        }
+        self.kv_count += 1;
+    }
 
-fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
-    push_str(buf, k);
-    buf.extend_from_slice(&4u32.to_le_bytes());
-    buf.extend_from_slice(&v.to_le_bytes());
-}
+    fn tensor_f32_1d(&mut self, name: &str, elems: u64, raw: &[u8]) {
+        let align = DEFAULT_ALIGNMENT as usize;
+        let rem = self.payload.len() % align;
+        if rem != 0 {
+            self.payload.resize(self.payload.len() + (align - rem), 0);
+        }
+        let offset = self.payload.len() as u64;
+        self.payload.extend_from_slice(raw);
 
-fn push_kv_str_array(buf: &mut Vec<u8>, k: &str, items: &[String]) {
-    push_str(buf, k);
-    buf.extend_from_slice(&9u32.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-    buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
-    for s in items {
-        push_str(buf, s);
+        Self::push_str(&mut self.descs, name);
+        self.descs.extend_from_slice(&1u32.to_le_bytes());
+        self.descs.extend_from_slice(&elems.to_le_bytes());
+        self.descs.extend_from_slice(&0u32.to_le_bytes()); // F32
+        self.descs.extend_from_slice(&offset.to_le_bytes());
+        self.tensor_count += 1;
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC);
+        buf.extend_from_slice(&GGUF_VERSION_V3.to_le_bytes());
+        buf.extend_from_slice(&self.tensor_count.to_le_bytes());
+        buf.extend_from_slice(&self.kv_count.to_le_bytes());
+        buf.extend_from_slice(&self.kvs);
+        buf.extend_from_slice(&self.descs);
+
+        let align = DEFAULT_ALIGNMENT as usize;
+        let rem = buf.len() % align;
+        if rem != 0 {
+            buf.resize(buf.len() + (align - rem), 0);
+        }
+        buf.extend_from_slice(&self.payload);
+        buf
     }
 }
 
-fn push_kv_i32_array(buf: &mut Vec<u8>, k: &str, items: &[i32]) {
-    push_str(buf, k);
-    buf.extend_from_slice(&9u32.to_le_bytes());
-    buf.extend_from_slice(&5u32.to_le_bytes());
-    buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
-    for v in items {
-        buf.extend_from_slice(&v.to_le_bytes());
+fn percentile(sorted: &[f64], num: usize, den: usize) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (sorted.len() - 1) * num / den;
+    sorted[idx]
+}
+
+fn bytes_to_mib(bytes: u64) -> f64 {
+    (bytes as f64) / (1024.0 * 1024.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|&v| v.to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_inspect_and_self_bench_args() {
+        let insp = parse_inspect_args(&s(&["m.gguf", "--iters", "50", "--prompt", "hi"]))
+            .expect("inspect args");
+        assert_eq!(insp.model_path, "m.gguf");
+        assert_eq!(insp.iters, 50);
+        assert_eq!(insp.prompt, "hi");
+        assert!(parse_inspect_args(&s(&["m.gguf", "--iters", "0"])).is_err());
+
+        let sb = parse_self_bench_args(&s(&["--vocab", "1024", "--tensors", "8", "--iters", "10"]))
+            .expect("self-bench args");
+        assert_eq!(sb.vocab, 1024);
+        assert_eq!(sb.tensors, 8);
+        assert_eq!(sb.iters, 10);
+        assert!(parse_self_bench_args(&s(&["--vocab", "64"])).is_err());
     }
 }
