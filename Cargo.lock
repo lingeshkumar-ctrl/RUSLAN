@@ -17,6 +17,9 @@ version = "0.1.0"
 [[package]]
 name = "infer-cpu"
 version = "0.1.0"
+dependencies = [
+ "infer-core",
+]
 
 [[package]]
 name = "infer-cuda"
