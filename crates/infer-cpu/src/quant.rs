@@ -838,8 +838,9 @@ mod tests {
         quantize_q8_0(&row0, &mut w_q8[..Q8_0_BLOCK_BYTES]).expect("q8 row0");
         quantize_q8_0(&row1, &mut w_q8[Q8_0_BLOCK_BYTES..]).expect("q8 row1");
         matvec_scalar(GgmlType::Q8_0, &w_q8, rows, cols, &x, &mut out).expect("q8 matvec");
-        assert!(approx_eq(out[0], expected0, 1e-3));
-        assert!(approx_eq(out[1], expected1, 1e-3));
+        // f16 scale rounding introduces ~6.1e-5 relative error for 1/127.
+        assert!(approx_eq(out[0], expected0, expected0.abs() * 5e-4));
+        assert!(approx_eq(out[1], expected1, expected1.abs() * 5e-4));
 
         // Q4_0
         let mut w_q4 = [0u8; 2 * Q4_0_BLOCK_BYTES];
