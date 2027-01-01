@@ -3,7 +3,7 @@
 //! Borrows quantized weight slices directly from [`GgufFile`], uses [`Arena`] for
 //! all intermediate activations, and supports optional Qwen2 QKV biases as well as
 //! tied `output.weight` -> `token_embd.weight` embeddings.
-
+use crate::k_quants::{dequantize_q4_k, dequantize_q5_k, dequantize_q6_k};
 use std::collections::HashMap;
 
 use infer_core::InferError;
@@ -678,7 +678,14 @@ fn decode_vector_tensor(
 fn row_byte_len(name: &str, ggml_type: GgmlType, cols: usize) -> Result<usize, InferError> {
     if !matches!(
         ggml_type,
-        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::Q8_0 | GgmlType::Q4_0
+        GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::BF16
+            | GgmlType::Q8_0
+            | GgmlType::Q4_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
     ) {
         return Err(InferError::InvalidFormat(format!(
             "unsupported tensor type for '{name}': {ggml_type:?} (supported: F32, F16, BF16, Q8_0, Q4_0)"
@@ -712,6 +719,9 @@ fn dequantize_tensor_into(
         GgmlType::BF16 => dequantize_bf16(src, dst),
         GgmlType::Q8_0 => dequantize_q8_0(src, dst),
         GgmlType::Q4_0 => dequantize_q4_0(src, dst),
+        GgmlType::Q4K => dequantize_q4_k(src, dst),
+        GgmlType::Q5K => dequantize_q5_k(src, dst),
+        GgmlType::Q6K => dequantize_q6_k(src, dst),
         other => Err(InferError::InvalidFormat(format!(
             "dequantization not yet implemented for {other:?}"
         ))),

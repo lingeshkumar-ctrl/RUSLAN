@@ -3,6 +3,7 @@
 //! Serves as the numerical ground truth for `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0`
 //! before layering in `AVX2`/`FMA` and `NEON` SIMD backends.
 
+use crate::k_quants::{vec_dot_q4_k_f32, vec_dot_q5_k_f32, vec_dot_q6_k_f32};
 use infer_core::InferError;
 use infer_core::gguf::GgmlType;
 
@@ -629,6 +630,9 @@ pub fn matvec_scalar(
         GgmlType::BF16 => vec_dot_bf16_f32,
         GgmlType::Q8_0 => vec_dot_q8_0_f32,
         GgmlType::Q4_0 => vec_dot_q4_0_f32,
+        GgmlType::Q4K => vec_dot_q4_k_f32,
+        GgmlType::Q5K => vec_dot_q5_k_f32,
+        GgmlType::Q6K => vec_dot_q6_k_f32,
         other => {
             return Err(InferError::InvalidFormat(format!(
                 "matvec scalar kernel not yet implemented for {other:?}"
