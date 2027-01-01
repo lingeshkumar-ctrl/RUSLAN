@@ -74,6 +74,7 @@ impl GgmlType {
             Self::F32 => Some((1, 4)),
             Self::F16 | Self::BF16 => Some((1, 2)),
             Self::Q4_0 => Some((32, 18)),
+            Self::Q5_0 => Some((32, 22)),
             Self::Q8_0 => Some((32, 34)),
             Self::Q4K => Some((256, 144)),
             Self::Q5K => Some((256, 176)),

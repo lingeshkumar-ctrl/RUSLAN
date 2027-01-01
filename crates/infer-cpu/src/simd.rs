@@ -1,7 +1,4 @@
 //! Runtime-dispatched SIMD kernels (`AVX2 + FMA + F16C` on x86_64) with clean scalar fallback.
-//!
-//! All `unsafe` intrinsics are strictly isolated inside `mod x86` behind runtime
-//! CPU feature checks; non-x86_64 targets compile cleanly with zero warnings.
 
 use infer_core::gguf::GgmlType;
 
@@ -23,8 +20,6 @@ pub fn active_backend_name() -> &'static str {
 }
 
 /// Attempts SIMD `Q4_K`/`Q5_K`/`Q6_K` × `Q8_K` matvec for `[start_row..start_row + out.len())`.
-///
-/// Returns `true` if handled by SIMD, or `false` to fall back to scalar.
 #[allow(unsafe_code)]
 pub fn try_matvec_q8_k_rows(
     ggml_type: GgmlType,
@@ -50,7 +45,7 @@ pub fn try_matvec_q8_k_rows(
     false
 }
 
-/// Attempts SIMD `Q8_0`/`Q4_0` × `Q8_0` matvec for `[start_row..start_row + out.len())`.
+/// Attempts SIMD `Q8_0`/`Q4_0`/`Q5_0` × `Q8_0` matvec for `[start_row..start_row + out.len())`.
 #[allow(unsafe_code)]
 pub fn try_matvec_q8_0_rows(
     ggml_type: GgmlType,
@@ -124,15 +119,17 @@ mod x86 {
         _mm256_castsi256_ps, _mm256_cmpeq_epi8, _mm256_cvtepi32_ps, _mm256_cvtepu16_epi32,
         _mm256_cvtph_ps, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
         _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_or_si256,
-        _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_ps, _mm256_setzero_ps,
-        _mm256_setzero_si256, _mm256_sign_epi8, _mm256_slli_epi16, _mm256_slli_epi32,
-        _mm256_srli_epi16, _mm256_sub_epi8,
+        _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_ps,
+        _mm256_setr_epi8, _mm256_setzero_ps, _mm256_setzero_si256, _mm256_shuffle_epi8,
+        _mm256_sign_epi8, _mm256_slli_epi16, _mm256_slli_epi32, _mm256_srli_epi16, _mm256_sub_epi8,
     };
 
     use infer_core::gguf::GgmlType;
 
     use crate::k_quants::{Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8KBlock};
-    use crate::quant::{Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, bf16_to_f32, f16_to_f32};
+    use crate::quant::{
+        Q4_0_BLOCK_BYTES, Q5_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, bf16_to_f32, f16_to_f32,
+    };
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -440,6 +437,57 @@ mod x86 {
 
     #[inline]
     #[target_feature(enable = "avx2,fma")]
+    fn vec_dot_q5_0_q8_0_avx2(q5_bytes: &[u8], q8_bytes: &[u8]) -> f32 {
+        let (q5_blocks, _) = q5_bytes.as_chunks::<Q5_0_BLOCK_BYTES>();
+        let (q8_blocks, _) = q8_bytes.as_chunks::<Q8_0_BLOCK_BYTES>();
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let sixteen = _mm256_set1_epi8(16);
+        let ones = _mm256_set1_epi16(1);
+        let shuf_mask = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
+            3, 3, 3,
+        );
+        let bit_mask = _mm256_setr_epi8(
+            1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64,
+            -128, 1, 2, 4, 8, 16, 32, 64, -128,
+        );
+        let mut acc_f = _mm256_setzero_ps();
+
+        for (q5, q8) in q5_blocks.iter().zip(q8_blocks.iter()) {
+            let d5 = f16_to_f32(u16::from_le_bytes([q5[0], q5[1]]));
+            let d8 = f16_to_f32(u16::from_le_bytes([q8[0], q8[1]]));
+            let qh_u32 = u32::from_le_bytes([q5[2], q5[3], q5[4], q5[5]]);
+
+            // SAFETY: `q5[6..22]` is 16 bytes and `q8[2..34]` is 32 bytes.
+            let (raw, vy) = unsafe {
+                (
+                    _mm_loadu_si128(q5[6..22].as_ptr().cast::<__m128i>()),
+                    _mm256_loadu_si256(q8[2..34].as_ptr().cast::<__m256i>()),
+                )
+            };
+
+            let q_lo = _mm_and_si128(raw, mask_0f);
+            let q_hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
+            let q_nibbles = _mm256_set_m128i(q_hi, q_lo);
+
+            let qh_bcast = _mm256_set1_epi32(qh_u32.cast_signed());
+            let qh_bytes = _mm256_shuffle_epi8(qh_bcast, shuf_mask);
+            let qh_eq = _mm256_cmpeq_epi8(_mm256_and_si256(qh_bytes, bit_mask), bit_mask);
+            let qh_bit4 = _mm256_and_si256(qh_eq, sixteen);
+
+            let vx = _mm256_sub_epi8(_mm256_or_si256(q_nibbles, qh_bit4), sixteen);
+            let ax = _mm256_sign_epi8(vx, vx);
+            let sy = _mm256_sign_epi8(vy, vx);
+            let p = _mm256_maddubs_epi16(ax, sy);
+            let q = _mm256_madd_epi16(p, ones);
+            acc_f = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), _mm256_set1_ps(d5 * d8), acc_f);
+        }
+
+        hsum_f32(acc_f)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
     fn vec_dot_f32_bytes_avx2(a_f32: &[u8], b: &[f32]) -> f32 {
         let (a_chunks, a_rem) = a_f32.as_chunks::<32>();
         let (b_chunks, b_rem) = b.as_chunks::<8>();
@@ -581,6 +629,11 @@ mod x86 {
                     *dst = vec_dot_q4_0_q8_0_avx2(row, x_q8);
                 }
             }
+            GgmlType::Q5_0 => {
+                for (row, dst) in slice.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                    *dst = vec_dot_q5_0_q8_0_avx2(row, x_q8);
+                }
+            }
             other => unreachable!("unsupported matvec_q8_0_avx2 type: {other:?}"),
         }
     }
@@ -635,8 +688,9 @@ mod tests {
         vec_dot_q4_k_q8_k_raw, vec_dot_q5_k_q8_k_raw, vec_dot_q6_k_q8_k_raw,
     };
     use crate::quant::{
-        Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK8_0, f32_to_f16, quantize_q4_0, quantize_q8_0,
-        vec_dot_bf16_f32, vec_dot_f16_f32, vec_dot_f32_bytes, vec_dot_q4_0_q8_0, vec_dot_q8_0_q8_0,
+        Q4_0_BLOCK_BYTES, Q5_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK8_0, f32_to_f16, quantize_q4_0,
+        quantize_q5_0, quantize_q8_0, vec_dot_bf16_f32, vec_dot_f16_f32, vec_dot_f32_bytes,
+        vec_dot_q4_0_q8_0, vec_dot_q5_0_q8_0, vec_dot_q8_0_q8_0,
     };
 
     fn approx_eq(a: f32, b: f32, tol: f32) -> bool {
@@ -653,7 +707,6 @@ mod tests {
         let mut qx = vec![Q8KBlock::ZERO; cols / QK_K];
         quantize_q8_k(&x, &mut qx).expect("quantize q8_k");
 
-        // Build deterministic multi-block rows for Q4_K, Q5_K, Q6_K.
         let mut q4k = vec![0u8; 2 * Q4_K_BLOCK_BYTES];
         for (i, b) in q4k.iter_mut().enumerate() {
             *b = ((i * 37 + 11) & 0xFF) as u8;
@@ -709,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn simd_q8_0_q4_0_and_float_rows_match_scalar_reference() {
+    fn simd_q8_0_q4_0_q5_0_and_float_rows_match_scalar_reference() {
         let cols = 96usize;
         let w: Vec<f32> = (0..cols).map(|i| ((i as f32) - 48.0) * 0.05).collect();
         let x: Vec<f32> = (0..cols).map(|i| ((i as f32) - 30.0) * 0.04).collect();
@@ -740,7 +793,17 @@ mod tests {
             );
         }
 
-        // Float paths with non-multiple-of-8 tail (cols = 37).
+        let mut w_q5 = vec![0u8; (cols / QK8_0) * Q5_0_BLOCK_BYTES];
+        quantize_q5_0(&w, &mut w_q5).expect("quantize w_q5");
+        if try_matvec_q8_0_rows(GgmlType::Q5_0, &w_q5, 0, w_q5.len(), &qx, &mut out) {
+            let ref_val = vec_dot_q5_0_q8_0(&w_q5, &qx).unwrap();
+            assert!(
+                approx_eq(out[0], ref_val, 1e-3),
+                "q5 simd={} ref={ref_val}",
+                out[0]
+            );
+        }
+
         let wf = &w[..37];
         let xf = &x[..37];
         let w_f32: Vec<u8> = wf.iter().flat_map(|v| v.to_le_bytes()).collect();

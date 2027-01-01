@@ -24,7 +24,7 @@ use crate::ops::{
 use crate::pool::{ThreadPool, default_threads};
 use crate::quant::{
     Q8_0_BLOCK_BYTES, QK8_0, dequantize_bf16, dequantize_f16, dequantize_f32, dequantize_q4_0,
-    dequantize_q8_0, matvec_f32_rows, matvec_q8_0_rows, quantize_q8_0,
+    dequantize_q5_0, dequantize_q8_0, matvec_f32_rows, matvec_q8_0_rows, quantize_q8_0,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -750,6 +750,7 @@ fn row_byte_len(name: &str, ggml_type: GgmlType, cols: usize) -> Result<usize, I
             | GgmlType::BF16
             | GgmlType::Q8_0
             | GgmlType::Q4_0
+            | GgmlType::Q5_0
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
@@ -786,6 +787,7 @@ fn dequantize_tensor_into(
         GgmlType::BF16 => dequantize_bf16(src, dst),
         GgmlType::Q8_0 => dequantize_q8_0(src, dst),
         GgmlType::Q4_0 => dequantize_q4_0(src, dst),
+        GgmlType::Q5_0 => dequantize_q5_0(src, dst),
         GgmlType::Q4K => dequantize_q4_k(src, dst),
         GgmlType::Q5K => dequantize_q5_k(src, dst),
         GgmlType::Q6K => dequantize_q6_k(src, dst),
@@ -809,7 +811,7 @@ fn prepare_input<'b>(
 ) -> Result<PreparedInput<'b>, InferError> {
     let needs_q8_0 = types
         .iter()
-        .any(|t| matches!(t, GgmlType::Q8_0 | GgmlType::Q4_0));
+        .any(|t| matches!(t, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0));
     let needs_q8_k = types
         .iter()
         .any(|t| matches!(t, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K));
@@ -860,8 +862,10 @@ fn matvec_prepared(
                 out_chunk,
             );
         });
-    } else if matches!(view.ggml_type, GgmlType::Q8_0 | GgmlType::Q4_0)
-        && let Some(q8_0) = input.q8_0
+    } else if matches!(
+        view.ggml_type,
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0
+    ) && let Some(q8_0) = input.q8_0
     {
         pool.parallel_for_chunks(out, view.cols, |start_row, out_chunk| {
             matvec_q8_0_rows(
