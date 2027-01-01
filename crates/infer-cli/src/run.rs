@@ -7,6 +7,7 @@ use infer_core::config::ModelConfig;
 use infer_core::gguf::GgufFile;
 use infer_core::tokenizer::Tokenizer;
 use infer_cpu::model::{CpuModel, Rng, SamplerConfig, sample_token};
+use infer_cpu::simd::active_backend_name;
 
 /// Parsed command-line options for `infer-cli run`.
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +16,7 @@ pub struct RunArgs {
     pub prompt: String,
     pub max_tokens: usize,
     pub max_ctx: Option<usize>,
+    pub threads: Option<usize>,
     pub sampler: SamplerConfig,
     pub seed: u64,
     pub add_bos: bool,
@@ -23,12 +25,13 @@ pub struct RunArgs {
 /// Parses arguments following the `run` subcommand.
 ///
 /// Usage:
-/// `infer-cli run <model.gguf> [--prompt TEXT] [--max-tokens N] [--max-ctx N] [--temp F] [--top-p F] [--top-k N] [--seed N] [--no-bos]`
+/// `infer-cli run <model.gguf> [--prompt TEXT] [--max-tokens N] [--max-ctx N] [--threads N] [--temp F] [--top-p F] [--top-k N] [--seed N] [--no-bos]`
 pub fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut model_path: Option<String> = None;
     let mut prompt = String::new();
     let mut max_tokens = 32usize;
     let mut max_ctx: Option<usize> = None;
+    let mut threads: Option<usize> = None;
     let mut temperature = 0.0f32;
     let mut top_p = 1.0f32;
     let mut top_k = 0usize;
@@ -41,6 +44,7 @@ pub fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "--prompt" => prompt = next_value(&mut iter, "--prompt")?.to_owned(),
             "--max-tokens" => max_tokens = parse_value(&mut iter, "--max-tokens")?,
             "--max-ctx" => max_ctx = Some(parse_value(&mut iter, "--max-ctx")?),
+            "--threads" => threads = Some(parse_value(&mut iter, "--threads")?),
             "--temp" => temperature = parse_value(&mut iter, "--temp")?,
             "--top-p" => top_p = parse_value(&mut iter, "--top-p")?,
             "--top-k" => top_k = parse_value(&mut iter, "--top-k")?,
@@ -59,7 +63,7 @@ pub fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     }
 
     let model_path = model_path.ok_or_else(|| {
-        "missing <model.gguf> path\nusage: infer-cli run <model.gguf> [--prompt TEXT] [--max-tokens N] [--max-ctx N] [--temp F] [--top-p F] [--top-k N] [--seed N] [--no-bos]".to_owned()
+        "missing <model.gguf> path\nusage: infer-cli run <model.gguf> [--prompt TEXT] [--max-tokens N] [--max-ctx N] [--threads N] [--temp F] [--top-p F] [--top-k N] [--seed N] [--no-bos]".to_owned()
     })?;
 
     Ok(RunArgs {
@@ -67,6 +71,7 @@ pub fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         prompt,
         max_tokens,
         max_ctx,
+        threads,
         sampler: SamplerConfig {
             temperature,
             top_p,
@@ -114,7 +119,6 @@ pub fn run_from_bytes(bytes: &[u8], opts: &RunArgs) -> Result<(), String> {
     }
 
     let gen_limit = opts.max_tokens.min(max_ctx - prompt_tokens.len());
-    // Max position passed to forward_token is prompt_len + gen_limit - 2 (when gen_limit >= 1).
     let max_seq_len = prompt_tokens
         .len()
         .checked_add(gen_limit.saturating_sub(1))
@@ -123,6 +127,9 @@ pub fn run_from_bytes(bytes: &[u8], opts: &RunArgs) -> Result<(), String> {
     let model_start = Instant::now();
     let mut model =
         CpuModel::from_gguf(&gguf, max_seq_len).map_err(|e| format!("model load failed: {e:?}"))?;
+    if let Some(t) = opts.threads {
+        model.set_num_threads(t);
+    }
     let model_ms = model_start.elapsed().as_secs_f64() * 1000.0;
     let kv_mib = (model.kv_cache().byte_len() as f64) / (1024.0 * 1024.0);
 
@@ -138,7 +145,9 @@ pub fn run_from_bytes(bytes: &[u8], opts: &RunArgs) -> Result<(), String> {
         max_seq_len,
     );
     eprintln!(
-        "Load:     meta={meta_ms:.2} ms | model={model_ms:.2} ms | prompt_tokens={} | max_gen={gen_limit}",
+        "Engine:   simd={} | threads={} | meta={meta_ms:.2} ms | model={model_ms:.2} ms | prompt_tokens={} | max_gen={gen_limit}",
+        active_backend_name(),
+        model.num_threads(),
         prompt_tokens.len(),
     );
     eprintln!("---");
@@ -278,6 +287,7 @@ mod tests {
         assert_eq!(def.prompt, "");
         assert_eq!(def.max_tokens, 32);
         assert_eq!(def.max_ctx, None);
+        assert_eq!(def.threads, None);
         assert_eq!(def.sampler, SamplerConfig::default());
         assert_eq!(def.seed, 42);
         assert!(def.add_bos);
@@ -290,6 +300,8 @@ mod tests {
             "16",
             "--max-ctx",
             "128",
+            "--threads",
+            "6",
             "--temp",
             "0.7",
             "--top-p",
@@ -305,6 +317,7 @@ mod tests {
         assert_eq!(full.prompt, "Hello world");
         assert_eq!(full.max_tokens, 16);
         assert_eq!(full.max_ctx, Some(128));
+        assert_eq!(full.threads, Some(6));
         assert_eq!(full.sampler.temperature, 0.7);
         assert_eq!(full.sampler.top_p, 0.9);
         assert_eq!(full.sampler.top_k, 40);

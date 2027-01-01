@@ -2,8 +2,8 @@
 //!
 //! Borrows quantized weight slices directly from [`GgufFile`], uses [`Arena`] for
 //! all intermediate activations, caches RoPE trig tables per token, quantizes
-//! activations to `Q8_0`/`Q8_K` for integer dot products, and parallelizes matvecs
-//! across CPU threads.
+//! activations to `Q8_0`/`Q8_K` for integer dot products, and dispatches matvecs
+//! across a persistent work-stealing [`ThreadPool`] with SIMD fast paths.
 
 use std::collections::HashMap;
 
@@ -21,7 +21,7 @@ use crate::ops::{
     GqaParams, RopeCache, RopeStyle, add_in_place, gqa_attention_token, rmsnorm, rope_apply_cached,
     softmax_in_place, swiglu,
 };
-use crate::pool::{default_threads, parallel_for_chunks};
+use crate::pool::{ThreadPool, default_threads};
 use crate::quant::{
     Q8_0_BLOCK_BYTES, QK8_0, dequantize_bf16, dequantize_f16, dequantize_f32, dequantize_q4_0,
     dequantize_q8_0, matvec_f32_rows, matvec_q8_0_rows, quantize_q8_0,
@@ -82,7 +82,7 @@ pub struct CpuModel<'a> {
     rope_cache: RopeCache,
     act_q8_0: Vec<u8>,
     act_q8_k: Vec<Q8KBlock>,
-    num_threads: usize,
+    pool: ThreadPool,
     logits: Vec<f32>,
 }
 
@@ -262,7 +262,7 @@ impl<'a> CpuModel<'a> {
             rope_cache,
             act_q8_0,
             act_q8_k,
-            num_threads: default_threads(),
+            pool: ThreadPool::new(default_threads()),
             logits,
         })
     }
@@ -280,11 +280,14 @@ impl<'a> CpuModel<'a> {
     }
 
     pub const fn num_threads(&self) -> usize {
-        self.num_threads
+        self.pool.num_threads()
     }
 
     pub fn set_num_threads(&mut self, threads: usize) {
-        self.num_threads = threads.max(1);
+        let clamped = threads.max(1);
+        if clamped != self.pool.num_threads() {
+            self.pool = ThreadPool::new(clamped);
+        }
     }
 
     /// Runs a single-token forward pass at sequence index `pos` and returns logits.
@@ -308,7 +311,6 @@ impl<'a> CpuModel<'a> {
         let dims = self.dims;
         let eps = self.config.rms_norm_eps;
         let kv_len = pos + 1;
-        let num_threads = self.num_threads;
         self.rope_cache.prepare(pos);
 
         let mut frame = self.arena.frame();
@@ -356,15 +358,15 @@ impl<'a> CpuModel<'a> {
                 &mut self.act_q8_0,
                 &mut self.act_q8_k,
             )?;
-            matvec_prepared(layer.wq, &qkv_in, q, num_threads);
+            matvec_prepared(layer.wq, &qkv_in, q, &mut self.pool);
             if let Some(bq) = layer.bq.as_deref() {
                 add_in_place(q, bq)?;
             }
-            matvec_prepared(layer.wk, &qkv_in, k, num_threads);
+            matvec_prepared(layer.wk, &qkv_in, k, &mut self.pool);
             if let Some(bk) = layer.bk.as_deref() {
                 add_in_place(k, bk)?;
             }
-            matvec_prepared(layer.wv, &qkv_in, v, num_threads);
+            matvec_prepared(layer.wv, &qkv_in, v, &mut self.pool);
             if let Some(bv) = layer.bv.as_deref() {
                 add_in_place(v, bv)?;
             }
@@ -394,7 +396,7 @@ impl<'a> CpuModel<'a> {
                 &mut self.act_q8_0,
                 &mut self.act_q8_k,
             )?;
-            matvec_prepared(layer.wo, &o_in, proj, num_threads);
+            matvec_prepared(layer.wo, &o_in, proj, &mut self.pool);
             add_in_place(x, proj)?;
 
             rmsnorm(x, &layer.ffn_norm, eps, x_norm)?;
@@ -404,8 +406,8 @@ impl<'a> CpuModel<'a> {
                 &mut self.act_q8_0,
                 &mut self.act_q8_k,
             )?;
-            matvec_prepared(layer.w_gate, &ff_in, ff_gate, num_threads);
-            matvec_prepared(layer.w_up, &ff_in, ff_up, num_threads);
+            matvec_prepared(layer.w_gate, &ff_in, ff_gate, &mut self.pool);
+            matvec_prepared(layer.w_up, &ff_in, ff_up, &mut self.pool);
             swiglu(ff_gate, ff_up, ff_act)?;
 
             let down_in = prepare_input(
@@ -414,7 +416,7 @@ impl<'a> CpuModel<'a> {
                 &mut self.act_q8_0,
                 &mut self.act_q8_k,
             )?;
-            matvec_prepared(layer.w_down, &down_in, proj, num_threads);
+            matvec_prepared(layer.w_down, &down_in, proj, &mut self.pool);
             add_in_place(x, proj)?;
         }
 
@@ -426,7 +428,7 @@ impl<'a> CpuModel<'a> {
             &mut self.act_q8_0,
             &mut self.act_q8_k,
         )?;
-        matvec_prepared(self.output, &out_in, &mut self.logits, num_threads);
+        matvec_prepared(self.output, &out_in, &mut self.logits, &mut self.pool);
         Ok(&self.logits)
     }
 }
@@ -841,14 +843,14 @@ fn matvec_prepared(
     view: MatrixView<'_>,
     input: &PreparedInput<'_>,
     out: &mut [f32],
-    num_threads: usize,
+    pool: &mut ThreadPool,
 ) {
     if matches!(
         view.ggml_type,
         GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
     ) && let Some(q8_k) = input.q8_k
     {
-        parallel_for_chunks(out, view.cols, num_threads, |start_row, out_chunk| {
+        pool.parallel_for_chunks(out, view.cols, |start_row, out_chunk| {
             matvec_q8_k_rows(
                 view.ggml_type,
                 view.data,
@@ -861,7 +863,7 @@ fn matvec_prepared(
     } else if matches!(view.ggml_type, GgmlType::Q8_0 | GgmlType::Q4_0)
         && let Some(q8_0) = input.q8_0
     {
-        parallel_for_chunks(out, view.cols, num_threads, |start_row, out_chunk| {
+        pool.parallel_for_chunks(out, view.cols, |start_row, out_chunk| {
             matvec_q8_0_rows(
                 view.ggml_type,
                 view.data,
@@ -872,7 +874,7 @@ fn matvec_prepared(
             );
         });
     } else {
-        parallel_for_chunks(out, view.cols, num_threads, |start_row, out_chunk| {
+        pool.parallel_for_chunks(out, view.cols, |start_row, out_chunk| {
             matvec_f32_rows(
                 view.ggml_type,
                 view.data,
@@ -1199,7 +1201,6 @@ mod tests {
         b.tensor("blk.0.ffn_gate.weight", &[embd as u64, ff as u64], 2, &wg_q);
         b.tensor("blk.0.ffn_up.weight", &[embd as u64, ff as u64], 2, &wu_q);
         b.tensor("blk.0.ffn_down.weight", &[ff as u64, embd as u64], 2, &wd_q);
-        // Intentionally omit output.weight to exercise tied embeddings.
 
         let bytes = b.finish();
         let gguf = GgufFile::parse(&bytes).expect("valid tiny llama gguf");

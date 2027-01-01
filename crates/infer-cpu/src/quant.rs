@@ -659,6 +659,9 @@ pub fn matvec_f32_rows(
     x: &[f32],
     out: &mut [f32],
 ) {
+    if crate::simd::try_matvec_f32_rows(ggml_type, weights, start_row, row_bytes, x, out) {
+        return;
+    }
     let start = start_row * row_bytes;
     let slice = &weights[start..start + out.len() * row_bytes];
     match ggml_type {
@@ -715,6 +718,9 @@ pub fn matvec_q8_0_rows(
     x_q8: &[u8],
     out: &mut [f32],
 ) {
+    if crate::simd::try_matvec_q8_0_rows(ggml_type, weights, start_row, row_bytes, x_q8, out) {
+        return;
+    }
     let start = start_row * row_bytes;
     let slice = &weights[start..start + out.len() * row_bytes];
     match ggml_type {

@@ -662,6 +662,9 @@ pub fn matvec_q8_k_rows(
     x_q8_k: &[Q8KBlock],
     out: &mut [f32],
 ) {
+    if crate::simd::try_matvec_q8_k_rows(ggml_type, weights, start_row, row_bytes, x_q8_k, out) {
+        return;
+    }
     let start = start_row * row_bytes;
     let slice = &weights[start..start + out.len() * row_bytes];
     match ggml_type {

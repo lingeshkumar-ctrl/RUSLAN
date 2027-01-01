@@ -1,53 +1,315 @@
-//! Safe, zero-dependency row-partitioned parallel execution for CPU matvecs.
+//! Persistent, zero-allocation work-stealing thread pool for CPU matvecs.
+//!
+//! Spawns worker threads once per [`ThreadPool`] (instead of per matvec), wakes
+//! via spin-then-park atomics, and distributes row tiles dynamically so fast
+//! P-cores naturally absorb more work than E-cores.
 
+use core::cell::UnsafeCell;
+use core::fmt;
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 
-/// Minimum multiply-add work (`rows * cols`) before spawning worker threads.
+/// Minimum multiply-add work (`rows * cols`) before waking worker threads.
 const PARALLEL_WORK_THRESHOLD: usize = 32_768;
 /// Minimum output rows required to split across threads.
 const PARALLEL_MIN_ROWS: usize = 32;
+/// Spin iterations before a worker parks on the condvar (keeps back-to-back
+/// matvecs at ~1 us wakeup while idling at 0% CPU between prompts).
+const WORKER_SPIN_ITERS: usize = 4_096;
 
 /// Default worker thread count capped for memory-bandwidth-bound decode.
 pub fn default_threads() -> usize {
-    std::thread::available_parallelism()
+    thread::available_parallelism()
         .map(NonZeroUsize::get)
         .unwrap_or(1)
         .min(8)
 }
 
-/// Runs `f(start_row, out_chunk)` over disjoint contiguous slices of `out`.
-///
-/// Falls back to inline single-threaded execution for small matrices.
-pub fn parallel_for_chunks<F>(out: &mut [f32], cols: usize, num_threads: usize, f: F)
-where
-    F: Fn(usize, &mut [f32]) + Sync,
-{
-    let rows = out.len();
-    if num_threads <= 1
-        || rows < PARALLEL_MIN_ROWS
-        || rows.saturating_mul(cols) < PARALLEL_WORK_THRESHOLD
-    {
-        f(0, out);
-        return;
+#[derive(Clone, Copy)]
+struct Job {
+    call: unsafe fn(*const (), usize, *mut f32, usize),
+    closure: *const (),
+    out_ptr: *mut f32,
+    total_rows: usize,
+    tile_rows: usize,
+}
+
+fn noop_call(_: *const (), _: usize, _: *mut f32, _: usize) {}
+
+impl Job {
+    const EMPTY: Self = Self {
+        call: noop_call,
+        closure: core::ptr::null(),
+        out_ptr: core::ptr::null_mut(),
+        total_rows: 0,
+        tile_rows: 1,
+    };
+}
+
+struct SyncJob(UnsafeCell<Job>);
+
+#[allow(unsafe_code)]
+// SAFETY: `SyncJob` is written solely by the main thread before bumping `generation`
+// (SeqCst) and read solely by workers after observing the new `generation` and before
+// incrementing `done_workers` (Release), while the main thread waits for all workers
+// to finish before returning.
+unsafe impl Sync for SyncJob {}
+
+#[allow(unsafe_code)]
+// SAFETY: `Arc<PoolShared>` transfers ownership of `SyncJob` across threads under
+// the synchronization protocol documented on `Sync`.
+unsafe impl Send for SyncJob {}
+
+struct PoolShared {
+    generation: AtomicUsize,
+    shutdown: AtomicBool,
+    next_row: AtomicUsize,
+    done_workers: AtomicUsize,
+    sleeping_workers: AtomicUsize,
+    wake_mu: Mutex<()>,
+    wake_cv: Condvar,
+    job: SyncJob,
+}
+
+struct WorkerDoneGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WorkerDoneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+struct MainWaitGuard<'a> {
+    done: &'a AtomicUsize,
+    expected: usize,
+}
+
+impl Drop for MainWaitGuard<'_> {
+    fn drop(&mut self) {
+        while self.done.load(Ordering::Acquire) < self.expected {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Persistent worker pool executing row-partitioned closures with zero per-call allocation.
+pub struct ThreadPool {
+    num_threads: usize,
+    shared: Arc<PoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl fmt::Debug for ThreadPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadPool")
+            .field("num_threads", &self.num_threads)
+            .field("workers", &self.workers.len())
+            .finish()
+    }
+}
+
+impl ThreadPool {
+    /// Creates a pool with `num_threads` total threads (1 main + `num_threads - 1` workers).
+    pub fn new(num_threads: usize) -> Self {
+        let num_threads = num_threads.max(1);
+        let shared = Arc::new(PoolShared {
+            generation: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            next_row: AtomicUsize::new(0),
+            done_workers: AtomicUsize::new(0),
+            sleeping_workers: AtomicUsize::new(0),
+            wake_mu: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            job: SyncJob(UnsafeCell::new(Job::EMPTY)),
+        });
+
+        let mut workers = Vec::with_capacity(num_threads - 1);
+        for idx in 1..num_threads {
+            let shared_clone = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name(format!("ruslan-cpu-{idx}"))
+                .spawn(move || worker_loop(&shared_clone))
+                .expect("failed to spawn RUSLAN worker thread");
+            workers.push(handle);
+        }
+
+        Self {
+            num_threads,
+            shared,
+            workers,
+        }
     }
 
-    let n_threads = num_threads.min(rows);
-    let chunk_rows = rows.div_ceil(n_threads);
-    let mut chunks = out.chunks_mut(chunk_rows);
-    let Some(first) = chunks.next() else {
-        return;
-    };
+    pub const fn num_threads(&self) -> usize {
+        self.num_threads
+    }
 
-    std::thread::scope(|scope| {
-        let f_ref = &f;
-        let mut start_row = first.len();
-        for chunk in chunks {
-            let chunk_start = start_row;
-            start_row += chunk.len();
-            scope.spawn(move || f_ref(chunk_start, chunk));
+    /// Runs `f(start_row, out_chunk)` over disjoint contiguous slices of `out`.
+    ///
+    /// Taking `&mut self` statically guarantees only one dispatch is active at a time.
+    #[allow(unsafe_code)]
+    pub fn parallel_for_chunks<F>(&mut self, out: &mut [f32], cols: usize, f: F)
+    where
+        F: Fn(usize, &mut [f32]) + Sync,
+    {
+        let rows = out.len();
+        if self.workers.is_empty()
+            || rows < PARALLEL_MIN_ROWS
+            || rows.saturating_mul(cols) < PARALLEL_WORK_THRESHOLD
+        {
+            f(0, out);
+            return;
         }
-        f_ref(0, first);
-    });
+
+        let target_tiles = self.num_threads * 4;
+        let tile_rows = rows.div_ceil(target_tiles).clamp(16, 128);
+
+        unsafe fn trampoline<F: Fn(usize, &mut [f32]) + Sync>(
+            closure: *const (),
+            start_row: usize,
+            out_ptr: *mut f32,
+            len: usize,
+        ) {
+            // SAFETY: `closure` points to a live `F` on the caller stack for the
+            // duration of the dispatch, and `[start_row..start_row + len)` was
+            // exclusively claimed via `next_row.fetch_add`.
+            let f_ref = unsafe { &*closure.cast::<F>() };
+            let chunk = unsafe { core::slice::from_raw_parts_mut(out_ptr.add(start_row), len) };
+            f_ref(start_row, chunk);
+        }
+
+        let job = Job {
+            call: trampoline::<F>,
+            closure: (&raw const f).cast::<()>(),
+            out_ptr: out.as_mut_ptr(),
+            total_rows: rows,
+            tile_rows,
+        };
+
+        // SAFETY: `&mut self` ensures no other dispatch is running and all workers
+        // completed the previous generation before the prior call returned.
+        unsafe {
+            *self.shared.job.0.get() = job;
+        }
+        self.shared.next_row.store(0, Ordering::Relaxed);
+        self.shared.done_workers.store(0, Ordering::Relaxed);
+
+        let next_gen = self
+            .shared
+            .generation
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        self.shared.generation.store(next_gen, Ordering::SeqCst);
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .shared
+                .wake_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.shared.wake_cv.notify_all();
+        }
+
+        let _wait = MainWaitGuard {
+            done: &self.shared.done_workers,
+            expected: self.workers.len(),
+        };
+        run_tiles(&self.shared, job);
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        if self.workers.is_empty() {
+            return;
+        }
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _guard = self
+                .shared
+                .wake_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.shared.wake_cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn worker_loop(shared: &PoolShared) {
+    let mut seen_gen = 0usize;
+    loop {
+        let mut cur_gen = shared.generation.load(Ordering::Acquire);
+        if cur_gen == seen_gen {
+            for _ in 0..WORKER_SPIN_ITERS {
+                if shared.shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                cur_gen = shared.generation.load(Ordering::Acquire);
+                if cur_gen != seen_gen {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        if cur_gen == seen_gen {
+            shared.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+            let mut guard = shared
+                .wake_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if shared.shutdown.load(Ordering::SeqCst) {
+                    drop(guard);
+                    shared.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+                cur_gen = shared.generation.load(Ordering::SeqCst);
+                if cur_gen != seen_gen {
+                    break;
+                }
+                guard = shared
+                    .wake_cv
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            drop(guard);
+            shared.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        seen_gen = cur_gen;
+        let _done = WorkerDoneGuard(&shared.done_workers);
+        // SAFETY: `generation` Acquire synchronizes with the main thread's SeqCst
+        // store after writing `job`, and `MainWaitGuard` keeps `job` valid until
+        // `_done` increments `done_workers`.
+        let job = unsafe { *shared.job.0.get() };
+        run_tiles(shared, job);
+    }
+}
+
+#[allow(unsafe_code)]
+fn run_tiles(shared: &PoolShared, job: Job) {
+    loop {
+        let start = shared.next_row.fetch_add(job.tile_rows, Ordering::Relaxed);
+        if start >= job.total_rows {
+            break;
+        }
+        let len = (job.total_rows - start).min(job.tile_rows);
+        // SAFETY: Each `fetch_add` yields a strictly disjoint `[start..start + len)`
+        // interval within `0..job.total_rows`.
+        unsafe {
+            (job.call)(job.closure, start, job.out_ptr, len);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -55,15 +317,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parallel_chunks_matches_serial_indices() {
-        let mut out = vec![0.0f32; 257];
-        parallel_for_chunks(&mut out, 256, 4, |start, chunk| {
+    fn persistent_pool_matches_serial_indices_across_dispatches() {
+        let mut pool = ThreadPool::new(4);
+        let mut out = vec![0.0f32; 513];
+        for round in 1..=5 {
+            pool.parallel_for_chunks(&mut out, 256, |start, chunk| {
+                for (i, slot) in chunk.iter_mut().enumerate() {
+                    *slot = ((start + i) * round) as f32;
+                }
+            });
+            for (idx, &val) in out.iter().enumerate() {
+                assert_eq!(val, (idx * round) as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn single_thread_pool_runs_inline() {
+        let mut pool = ThreadPool::new(1);
+        let mut out = vec![0.0f32; 64];
+        pool.parallel_for_chunks(&mut out, 1024, |start, chunk| {
             for (i, slot) in chunk.iter_mut().enumerate() {
                 *slot = (start + i) as f32;
             }
         });
-        for (idx, &val) in out.iter().enumerate() {
-            assert_eq!(val, idx as f32);
-        }
+        assert_eq!(out[63], 63.0);
     }
 }
