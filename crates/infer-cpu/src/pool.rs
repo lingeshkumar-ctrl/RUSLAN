@@ -1,5 +1,5 @@
 //! Persistent, zero-allocation work-stealing thread pool for CPU matvecs,
-//! batched prefill, and multi-head GQA attention.
+//! batched prefill, and multi-head GQA attention, with dynamic OS CPU topology detection.
 
 use core::cell::UnsafeCell;
 use core::fmt;
@@ -17,12 +17,277 @@ const PARALLEL_MIN_ROWS: usize = 32;
 /// Spin iterations before a worker parks on the condvar.
 const WORKER_SPIN_ITERS: usize = 4_096;
 
-/// Default worker thread count tuned for dual-channel DDR5 decode/prefill.
+/// Detected physical and logical CPU core layout for the current machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTopology {
+    /// Online physical cores available to the process (after container/quota caps).
+    pub physical_cores: usize,
+    /// Highest-efficiency-class (performance) physical cores, if reported by the OS.
+    pub perf_cores: usize,
+    /// Remaining lower-efficiency physical cores (0 on homogeneous CPUs).
+    pub efficiency_cores: usize,
+    /// Logical hardware threads reported by the OS.
+    pub logical_cores: usize,
+}
+
+/// Default worker thread count adapted dynamically to the host CPU and quota limits.
 pub fn default_threads() -> usize {
+    detect_cpu_topology().physical_cores.max(1)
+}
+
+fn fallback_logical_cores() -> usize {
     thread::available_parallelism()
         .map(NonZeroUsize::get)
         .unwrap_or(1)
-        .min(12)
+}
+
+/// Queries physical core counts (and P/E split where available) using OS APIs only.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn detect_cpu_topology() -> CpuTopology {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let logical = fallback_logical_cores();
+    let query_classes = || -> Option<Vec<u8>> {
+        let mut len: u32 = 0;
+        // SAFETY: Null buffer with `len = 0` queries the required byte size.
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(
+                RELATION_PROCESSOR_CORE,
+                core::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if ok != 0 || len == 0 {
+            return None;
+        }
+        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+
+        // Back buffer with `u64` to guarantee 8-byte alignment across records.
+        let words = (len as usize).div_ceil(8);
+        let mut buf = vec![0u64; words];
+        let mut returned_len = u32::try_from(buf.len() * 8).ok()?;
+        // SAFETY: `buf` is 8-byte aligned and writable for `returned_len` bytes.
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(
+                RELATION_PROCESSOR_CORE,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut returned_len,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+
+        let total = (returned_len as usize).min(buf.len() * 8);
+        // SAFETY: `buf` is initialized and valid to inspect as raw bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), total) };
+
+        let mut offset = 0usize;
+        let mut classes = Vec::new();
+        while offset + 8 <= bytes.len() {
+            let relationship = u32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]);
+            let size = u32::from_le_bytes([
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+                bytes[offset + 7],
+            ]) as usize;
+            if size < 8 || offset.saturating_add(size) > bytes.len() {
+                break;
+            }
+            if relationship == RELATION_PROCESSOR_CORE && size >= 10 {
+                // Byte 8 = Flags, byte 9 = EfficiencyClass (higher = faster core).
+                classes.push(bytes[offset + 9]);
+            }
+            offset += size;
+        }
+        (!classes.is_empty()).then_some(classes)
+    };
+
+    if let Some(classes) = query_classes() {
+        let physical = classes.len();
+        let max_eff = classes.iter().copied().max().unwrap_or(0);
+        let perf = classes.iter().filter(|&&c| c == max_eff).count();
+        let eff = physical - perf;
+        CpuTopology {
+            physical_cores: physical,
+            perf_cores: perf,
+            efficiency_cores: eff,
+            logical_cores: logical.max(physical),
+        }
+    } else {
+        CpuTopology {
+            physical_cores: logical,
+            perf_cores: logical,
+            efficiency_cores: 0,
+            logical_cores: logical,
+        }
+    }
+}
+
+/// Queries online physical cores from sysfs and respects Linux cgroup v2 `cpu.max` quotas.
+#[cfg(target_os = "linux")]
+pub fn detect_cpu_topology() -> CpuTopology {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    let parse_cpu_list = |s: &str| -> Vec<usize> {
+        let mut ids = Vec::new();
+        for part in s.trim().split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((a, b)) = part.split_once('-') {
+                if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>())
+                    && start <= end
+                    && end - start < 4096
+                {
+                    ids.extend(start..=end);
+                }
+            } else if let Ok(id) = part.parse::<usize>() {
+                ids.push(id);
+            }
+        }
+        ids
+    };
+
+    let cgroup_quota = (|| -> Option<usize> {
+        let cg = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let rel = cg.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+        let mut dir = PathBuf::from("/sys/fs/cgroup");
+        for comp in rel.trim_start_matches('/').split('/') {
+            if !comp.is_empty() {
+                dir.push(comp);
+            }
+        }
+        let mut min_cores: Option<usize> = None;
+        loop {
+            if let Ok(content) = fs::read_to_string(dir.join("cpu.max")) {
+                let mut parts = content.split_whitespace();
+                if let (Some(max_s), Some(period_s)) = (parts.next(), parts.next())
+                    && max_s != "max"
+                    && let (Ok(quota), Ok(period)) = (max_s.parse::<u64>(), period_s.parse::<u64>())
+                    && period > 0
+                {
+                    let cores = usize::try_from((quota / period).max(1)).unwrap_or(usize::MAX);
+                    min_cores = Some(min_cores.map_or(cores, |m| m.min(cores)));
+                }
+            }
+            if dir == Path::new("/sys/fs/cgroup") || !dir.pop() {
+                break;
+            }
+        }
+        min_cores
+    })();
+
+    let logical = fallback_logical_cores();
+    let online_physical = fs::read_to_string("/sys/devices/system/cpu/online")
+        .ok()
+        .map(|raw| {
+            let mut unique_cores = HashSet::new();
+            for id in parse_cpu_list(&raw) {
+                let base = format!("/sys/devices/system/cpu/cpu{id}/topology");
+                let siblings = fs::read_to_string(format!("{base}/core_cpus_list"))
+                    .or_else(|_| fs::read_to_string(format!("{base}/thread_siblings_list")));
+                if let Ok(sig) = siblings {
+                    unique_cores.insert(sig.trim().to_owned());
+                }
+            }
+            unique_cores.len()
+        })
+        .filter(|&n| n > 0);
+
+    let mut usable = online_physical.unwrap_or(logical).min(logical);
+    if let Some(quota) = cgroup_quota {
+        usable = usable.min(quota);
+    }
+    let usable = usable.max(1);
+
+    CpuTopology {
+        physical_cores: usable,
+        perf_cores: usable,
+        efficiency_cores: 0,
+        logical_cores: logical.max(usable),
+    }
+}
+
+/// Queries physical and performance-core counts via `sysctlbyname` on macOS.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn detect_cpu_topology() -> CpuTopology {
+    use core::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    let query = |name: &CStr| -> Option<usize> {
+        let mut val: c_int = 0;
+        let mut size = core::mem::size_of::<c_int>();
+        // SAFETY: `name` is NUL-terminated; `val` is writable for `size` bytes.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                (&raw mut val).cast::<c_void>(),
+                &mut size,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && val > 0).then_some(val as usize)
+    };
+
+    let logical = query(c"hw.logicalcpu").unwrap_or_else(fallback_logical_cores);
+    let physical = query(c"hw.physicalcpu").unwrap_or(logical).max(1);
+    let perf = query(c"hw.perflevel0.physicalcpu")
+        .unwrap_or(physical)
+        .min(physical);
+    CpuTopology {
+        physical_cores: physical,
+        perf_cores: perf,
+        efficiency_cores: physical.saturating_sub(perf),
+        logical_cores: logical.max(physical),
+    }
+}
+
+/// Portable fallback for other operating systems.
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+pub fn detect_cpu_topology() -> CpuTopology {
+    let logical = fallback_logical_cores().max(1);
+    CpuTopology {
+        physical_cores: logical,
+        perf_cores: logical,
+        efficiency_cores: 0,
+        logical_cores: logical,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -368,6 +633,15 @@ fn run_tiles(shared: &PoolShared, job: Job) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_topology_is_sane() {
+        let topo = detect_cpu_topology();
+        assert!(topo.physical_cores >= 1);
+        assert!(topo.perf_cores >= 1);
+        assert_eq!(topo.perf_cores + topo.efficiency_cores, topo.physical_cores);
+        assert!(topo.physical_cores <= topo.logical_cores);
+    }
 
     #[test]
     fn persistent_pool_matches_serial_indices_across_dispatches() {
