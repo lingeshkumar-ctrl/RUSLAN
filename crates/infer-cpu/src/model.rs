@@ -14,8 +14,8 @@ use crate::k_quants::{
 };
 use crate::kv_cache::KvCache;
 use crate::ops::{
-    GqaParams, RopeCache, RopeStyle, add_in_place, gqa_attention_token, rmsnorm, rope_apply_cached,
-    softmax_in_place, swiglu,
+    GqaParams, RopeCache, RopeStyle, add_in_place, gqa_attention_batch_parallel,
+    gqa_attention_token_parallel, rmsnorm, rope_apply_cached, softmax_in_place, swiglu,
 };
 use crate::pool::{ThreadPool, default_threads};
 use crate::quant::{
@@ -224,7 +224,7 @@ impl<'a> CpuModel<'a> {
             });
         }
 
-        let arena_elems = compute_arena_elems(&dims, max_seq_len)?;
+        let arena_elems = compute_arena_elems(&dims)?;
         let arena = Arena::new(arena_elems, DEFAULT_F32_ALIGN)?;
 
         let rope_cache = RopeCache::new(dims.rope_dim, config.rope_freq_base)?;
@@ -308,7 +308,6 @@ impl<'a> CpuModel<'a> {
         let ff_gate = frame.alloc(dims.ff)?;
         let ff_up = frame.alloc(dims.ff)?;
         let ff_act = frame.alloc(dims.ff)?;
-        let scores = frame.alloc(self.kv_cache.max_seq_len())?;
 
         // 1. Lookup and dequantize the single input token embedding row.
         let emb_start = token_idx
@@ -372,7 +371,14 @@ impl<'a> CpuModel<'a> {
 
             self.kv_cache.store(layer_idx, pos, k, v)?;
             let (k_cache, v_cache) = self.kv_cache.layer_slices(layer_idx, kv_len)?;
-            gqa_attention_token(gqa_params, q, k_cache, v_cache, scores, attn_out)?;
+            gqa_attention_token_parallel(
+                gqa_params,
+                q,
+                k_cache,
+                v_cache,
+                attn_out,
+                &mut self.pool,
+            )?;
 
             let o_in = prepare_input(
                 attn_out,
@@ -473,7 +479,6 @@ impl<'a> CpuModel<'a> {
         let mut ff_up_batch = alloc_zeroed(max_batch * dims.ff, 0.0f32)?;
         let mut ff_act_batch = alloc_zeroed(max_batch * dims.ff, 0.0f32)?;
         let mut tmp_rm = alloc_zeroed(max_out_rows * max_batch, 0.0f32)?;
-        let mut scores = alloc_zeroed(self.kv_cache.max_seq_len(), 0.0f32)?;
         let mut q8_0_batch = alloc_zeroed(max_batch * (max_cols / QK8_0) * Q8_0_BLOCK_BYTES, 0u8)?;
         let mut q8_k_batch = alloc_zeroed(max_batch * (max_cols / QK_K), Q8KBlock::ZERO)?;
 
@@ -482,6 +487,7 @@ impl<'a> CpuModel<'a> {
             let batch = (tokens.len() - offset).min(PREFILL_CHUNK);
             let chunk_tokens = &tokens[offset..offset + batch];
             let chunk_start_pos = start_pos + offset;
+            let batch_kv_len = chunk_start_pos + batch;
 
             let xb = &mut x_batch[..batch * dims.embd];
             let xnb = &mut x_norm_batch[..batch * dims.embd];
@@ -507,6 +513,14 @@ impl<'a> CpuModel<'a> {
                 )?;
             }
 
+            let batch_gqa_params = GqaParams {
+                kv_len: batch_kv_len,
+                head_count: dims.head_count,
+                head_count_kv: dims.head_count_kv,
+                head_dim_k: dims.head_dim_k,
+                head_dim_v: dims.head_dim_v,
+            };
+
             // 2. Transformer blocks over the full token chunk.
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 for t in 0..batch {
@@ -530,6 +544,7 @@ impl<'a> CpuModel<'a> {
                 matmul_prepared(layer.wk, &qkv_in, batch, &mut tmp_rm, kb, &mut self.pool);
                 matmul_prepared(layer.wv, &qkv_in, batch, &mut tmp_rm, vb, &mut self.pool);
 
+                // Apply biases, RoPE, and populate KV cache for all tokens in the chunk first.
                 for t in 0..batch {
                     let qt = &mut qb[t * dims.q_dim..(t + 1) * dims.q_dim];
                     let kt = &mut kb[t * dims.k_dim..(t + 1) * dims.k_dim];
@@ -562,23 +577,19 @@ impl<'a> CpuModel<'a> {
                     )?;
 
                     self.kv_cache.store(layer_idx, pos, kt, vt)?;
-                    let kv_len = pos + 1;
-                    let (k_cache, v_cache) = self.kv_cache.layer_slices(layer_idx, kv_len)?;
-                    gqa_attention_token(
-                        GqaParams {
-                            kv_len,
-                            head_count: dims.head_count,
-                            head_count_kv: dims.head_count_kv,
-                            head_dim_k: dims.head_dim_k,
-                            head_dim_v: dims.head_dim_v,
-                        },
-                        qt,
-                        k_cache,
-                        v_cache,
-                        &mut scores,
-                        &mut attnb[t * dims.v_total..(t + 1) * dims.v_total],
-                    )?;
                 }
+
+                // Dispatch all `batch × head_count` causal GQA heads in parallel across the pool.
+                let (k_cache, v_cache) = self.kv_cache.layer_slices(layer_idx, batch_kv_len)?;
+                gqa_attention_batch_parallel(
+                    batch_gqa_params,
+                    chunk_start_pos,
+                    qb,
+                    k_cache,
+                    v_cache,
+                    attnb,
+                    &mut self.pool,
+                )?;
 
                 let o_in = prepare_batch_input(
                     attnb,
@@ -843,7 +854,7 @@ fn build_dims(config: &ModelConfig) -> Result<ModelDims, InferError> {
     })
 }
 
-fn compute_arena_elems(dims: &ModelDims, max_seq_len: usize) -> Result<usize, InferError> {
+fn compute_arena_elems(dims: &ModelDims) -> Result<usize, InferError> {
     let lengths = [
         dims.embd,
         dims.embd,
@@ -855,7 +866,6 @@ fn compute_arena_elems(dims: &ModelDims, max_seq_len: usize) -> Result<usize, In
         dims.ff,
         dims.ff,
         dims.ff,
-        max_seq_len,
     ];
     let mut total = 0usize;
     for len in lengths {
@@ -1249,7 +1259,7 @@ fn matmul_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::{RopeParams, rope_apply_in_place};
+    use crate::ops::{RopeParams, gqa_attention_token, rope_apply_in_place};
     use crate::quant::{Q4_0_BLOCK_BYTES, quantize_q4_0};
     use infer_core::gguf::{DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_V3};
 

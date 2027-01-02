@@ -1,4 +1,5 @@
-//! Persistent, zero-allocation work-stealing thread pool for CPU matvecs and batched prefill.
+//! Persistent, zero-allocation work-stealing thread pool for CPU matvecs,
+//! batched prefill, and multi-head GQA attention.
 
 use core::cell::UnsafeCell;
 use core::fmt;
@@ -7,9 +8,11 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
-/// Minimum multiply-add work (`rows * cols * stride`) before waking worker threads.
+/// Minimum multiply-add work (`rows * cols * stride`) before waking workers for matvecs.
 const PARALLEL_WORK_THRESHOLD: usize = 32_768;
-/// Minimum output rows required to split across threads.
+/// Minimum work before waking workers for fine-grained tasks (like attention heads).
+const FINE_WORK_THRESHOLD: usize = 65_536;
+/// Minimum output rows required to split matvecs across threads.
 const PARALLEL_MIN_ROWS: usize = 32;
 /// Spin iterations before a worker parks on the condvar.
 const WORKER_SPIN_ITERS: usize = 4_096;
@@ -152,9 +155,6 @@ impl ThreadPool {
     }
 
     /// Runs `f(start_row, out_chunk)` over disjoint row blocks where each row has `stride` `f32`s.
-    ///
-    /// Taking `&mut self` statically guarantees only one dispatch is active at a time.
-    #[allow(unsafe_code)]
     pub fn parallel_for_strided<F>(&mut self, out: &mut [f32], stride: usize, cols: usize, f: F)
     where
         F: Fn(usize, &mut [f32]) + Sync,
@@ -173,7 +173,48 @@ impl ThreadPool {
 
         let target_tiles = self.num_threads * 4;
         let tile_rows = rows.div_ceil(target_tiles).clamp(16, 128);
+        self.dispatch_strided(out, stride, rows, tile_rows, f);
+    }
 
+    /// Runs `f(start_item, out_chunk)` over disjoint item blocks of width `stride`
+    /// with fine-grained tiles (`1..=4` items), suited for multi-head GQA attention.
+    pub fn parallel_for_fine<F>(
+        &mut self,
+        out: &mut [f32],
+        stride: usize,
+        work_per_item: usize,
+        f: F,
+    ) where
+        F: Fn(usize, &mut [f32]) + Sync,
+    {
+        assert!(
+            stride > 0 && out.len().is_multiple_of(stride),
+            "out length ({}) must be a multiple of non-zero stride ({stride})",
+            out.len()
+        );
+        let items = out.len() / stride;
+        let total_work = items.saturating_mul(work_per_item);
+        if self.workers.is_empty() || items <= 1 || total_work < FINE_WORK_THRESHOLD {
+            f(0, out);
+            return;
+        }
+
+        let target_tiles = self.num_threads * 4;
+        let tile_rows = items.div_ceil(target_tiles).clamp(1, 4);
+        self.dispatch_strided(out, stride, items, tile_rows, f);
+    }
+
+    #[allow(unsafe_code)]
+    fn dispatch_strided<F>(
+        &mut self,
+        out: &mut [f32],
+        stride: usize,
+        rows: usize,
+        tile_rows: usize,
+        f: F,
+    ) where
+        F: Fn(usize, &mut [f32]) + Sync,
+    {
         unsafe fn trampoline<F: Fn(usize, &mut [f32]) + Sync>(
             closure: *const (),
             start_row: usize,
@@ -361,6 +402,27 @@ mod tests {
         for r in 0..rows {
             for b in 0..stride {
                 assert_eq!(out[r * stride + b], (r * 10 + b) as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn fine_pool_handles_small_head_counts() {
+        let mut pool = ThreadPool::new(4);
+        let heads = 14usize;
+        let head_dim = 64usize;
+        let mut out = vec![0.0f32; heads * head_dim];
+        pool.parallel_for_fine(&mut out, head_dim, 32_768, |start_h, chunk| {
+            for (local_h, slice) in chunk.chunks_exact_mut(head_dim).enumerate() {
+                let h = start_h + local_h;
+                for (d, slot) in slice.iter_mut().enumerate() {
+                    *slot = (h * 100 + d) as f32;
+                }
+            }
+        });
+        for h in 0..heads {
+            for d in 0..head_dim {
+                assert_eq!(out[h * head_dim + d], (h * 100 + d) as f32);
             }
         }
     }

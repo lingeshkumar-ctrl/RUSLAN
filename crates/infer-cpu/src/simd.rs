@@ -19,6 +19,151 @@ pub fn active_backend_name() -> &'static str {
     "scalar"
 }
 
+/// Computes `sum_i (a[i] * b[i])` using `AVX2+FMA` when available.
+#[allow(unsafe_code)]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "dot_f32 length mismatch: {} != {}",
+        a.len(),
+        b.len()
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check above verified AVX2 + FMA support.
+            return unsafe { x86::dot_f32_avx2(a, b) };
+        }
+    }
+    crate::quant::vec_dot_f32_raw(a, b)
+}
+
+/// Computes `dst[i] += alpha * src[i]` using `AVX2+FMA` when available.
+#[allow(unsafe_code)]
+pub fn axpy_f32(dst: &mut [f32], alpha: f32, src: &[f32]) {
+    assert_eq!(
+        dst.len(),
+        src.len(),
+        "axpy_f32 length mismatch: {} != {}",
+        dst.len(),
+        src.len()
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check above verified AVX2 + FMA support.
+            unsafe {
+                x86::axpy_f32_avx2(dst, alpha, src);
+            }
+            return;
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += alpha * s;
+    }
+}
+
+/// Scales `dst[i] *= alpha` in place using `AVX2` when available.
+#[allow(unsafe_code)]
+pub fn scale_f32(dst: &mut [f32], alpha: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check above verified AVX2 support.
+            unsafe {
+                x86::scale_f32_avx2(dst, alpha);
+            }
+            return;
+        }
+    }
+    for d in dst {
+        *d *= alpha;
+    }
+}
+
+/// Computes `out_scores[i] = dot(q, &keys[i * stride .. i * stride + q.len()]) * scale`
+/// in a single SIMD dispatch.
+#[allow(unsafe_code)]
+pub fn dot_strided_f32(q: &[f32], keys: &[f32], stride: usize, scale: f32, out_scores: &mut [f32]) {
+    if out_scores.is_empty() {
+        return;
+    }
+    let dim = q.len();
+    assert!(
+        stride >= dim,
+        "dot_strided_f32 stride ({stride}) < dim ({dim})"
+    );
+    let needed = (out_scores.len() - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(dim))
+        .expect("dot_strided_f32 bounds overflow");
+    assert!(
+        keys.len() >= needed,
+        "dot_strided_f32 keys length ({}) < required ({needed})",
+        keys.len()
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check above verified AVX2 + FMA support.
+            unsafe {
+                x86::dot_strided_f32_avx2(q, keys, stride, scale, out_scores);
+            }
+            return;
+        }
+    }
+    for (i, score) in out_scores.iter_mut().enumerate() {
+        let base = i * stride;
+        *score = crate::quant::vec_dot_f32_raw(q, &keys[base..base + dim]) * scale;
+    }
+}
+
+/// Accumulates `dst[d] += sum_i (weights[i] * values[i * stride + d])` in a single
+/// SIMD dispatch, keeping 64-element output chunks resident in YMM registers.
+#[allow(unsafe_code)]
+pub fn axpy_strided_f32(dst: &mut [f32], weights: &[f32], values: &[f32], stride: usize) {
+    if weights.is_empty() || dst.is_empty() {
+        return;
+    }
+    let dim = dst.len();
+    assert!(
+        stride >= dim,
+        "axpy_strided_f32 stride ({stride}) < dim ({dim})"
+    );
+    let needed = (weights.len() - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(dim))
+        .expect("axpy_strided_f32 bounds overflow");
+    assert!(
+        values.len() >= needed,
+        "axpy_strided_f32 values length ({}) < required ({needed})",
+        values.len()
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check above verified AVX2 + FMA support.
+            unsafe {
+                x86::axpy_strided_f32_avx2(dst, weights, values, stride);
+            }
+            return;
+        }
+    }
+    for (i, &w) in weights.iter().enumerate() {
+        let base = i * stride;
+        for (d, &v) in dst.iter_mut().zip(&values[base..base + dim]) {
+            *d += w * v;
+        }
+    }
+}
+
 /// Attempts SIMD `Q4_K`/`Q5_K`/`Q6_K` × `Q8_K` matvec for `[start_row..start_row + out.len())`.
 #[allow(unsafe_code)]
 pub fn try_matvec_q8_k_rows(
@@ -115,13 +260,14 @@ mod x86 {
     use core::arch::x86_64::{
         __m128i, __m256, __m256i, _mm_add_ps, _mm_add_ss, _mm_and_si128, _mm_cvtss_f32,
         _mm_loadu_si128, _mm_movehdup_ps, _mm_movehl_ps, _mm_set1_epi8, _mm_set1_epi16,
-        _mm_srli_epi16, _mm256_add_epi32, _mm256_and_si256, _mm256_castps256_ps128,
+        _mm_srli_epi16, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256, _mm256_castps256_ps128,
         _mm256_castsi256_ps, _mm256_cmpeq_epi8, _mm256_cvtepi32_ps, _mm256_cvtepu16_epi32,
         _mm256_cvtph_ps, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
-        _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_or_si256,
-        _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_ps,
-        _mm256_setr_epi8, _mm256_setzero_ps, _mm256_setzero_si256, _mm256_shuffle_epi8,
-        _mm256_sign_epi8, _mm256_slli_epi16, _mm256_slli_epi32, _mm256_srli_epi16, _mm256_sub_epi8,
+        _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mul_ps,
+        _mm256_or_si256, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
+        _mm256_set1_ps, _mm256_setr_epi8, _mm256_setzero_ps, _mm256_setzero_si256,
+        _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_slli_epi16, _mm256_slli_epi32,
+        _mm256_srli_epi16, _mm256_storeu_ps, _mm256_sub_epi8,
     };
 
     use infer_core::gguf::GgmlType;
@@ -141,6 +287,162 @@ mod x86 {
         let sum2 = _mm_add_ps(sum4, shuf);
         let hi1 = _mm_movehl_ps(shuf, sum2);
         _mm_cvtss_f32(_mm_add_ss(sum2, hi1))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+        let (a16, a_rem16) = a.as_chunks::<16>();
+        let (b16, b_rem16) = b.as_chunks::<16>();
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+
+        for (ac, bc) in a16.iter().zip(b16.iter()) {
+            // SAFETY: `ac` and `bc` are 16-element `f32` arrays (`[0..8]` and `[8..16]`).
+            unsafe {
+                let va0 = _mm256_loadu_ps(ac.as_ptr());
+                let vb0 = _mm256_loadu_ps(bc.as_ptr());
+                acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+                let va1 = _mm256_loadu_ps(ac.as_ptr().add(8));
+                let vb1 = _mm256_loadu_ps(bc.as_ptr().add(8));
+                acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
+            }
+        }
+
+        let (a8, a_tail) = a_rem16.as_chunks::<8>();
+        let (b8, b_tail) = b_rem16.as_chunks::<8>();
+        for (ac, bc) in a8.iter().zip(b8.iter()) {
+            // SAFETY: `ac` and `bc` are 8-element `f32` arrays.
+            unsafe {
+                let va = _mm256_loadu_ps(ac.as_ptr());
+                let vb = _mm256_loadu_ps(bc.as_ptr());
+                acc0 = _mm256_fmadd_ps(va, vb, acc0);
+            }
+        }
+
+        let mut sum = hsum_f32(_mm256_add_ps(acc0, acc1));
+        for (&x, &y) in a_tail.iter().zip(b_tail.iter()) {
+            sum += x * y;
+        }
+        sum
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn axpy_f32_avx2(dst: &mut [f32], alpha: f32, src: &[f32]) {
+        let va = _mm256_set1_ps(alpha);
+        let (d8, d_tail) = dst.as_chunks_mut::<8>();
+        let (s8, s_tail) = src.as_chunks::<8>();
+        for (dc, sc) in d8.iter_mut().zip(s8.iter()) {
+            // SAFETY: `dc` and `sc` are 8-element `f32` arrays.
+            unsafe {
+                let vd = _mm256_loadu_ps(dc.as_ptr());
+                let vs = _mm256_loadu_ps(sc.as_ptr());
+                _mm256_storeu_ps(dc.as_mut_ptr(), _mm256_fmadd_ps(va, vs, vd));
+            }
+        }
+        for (d, &s) in d_tail.iter_mut().zip(s_tail.iter()) {
+            *d += alpha * s;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn scale_f32_avx2(dst: &mut [f32], alpha: f32) {
+        let va = _mm256_set1_ps(alpha);
+        let (d8, d_tail) = dst.as_chunks_mut::<8>();
+        for dc in d8 {
+            // SAFETY: `dc` is an 8-element `f32` array.
+            unsafe {
+                let vd = _mm256_loadu_ps(dc.as_ptr());
+                _mm256_storeu_ps(dc.as_mut_ptr(), _mm256_mul_ps(vd, va));
+            }
+        }
+        for d in d_tail {
+            *d *= alpha;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn dot_strided_f32_avx2(
+        q: &[f32],
+        keys: &[f32],
+        stride: usize,
+        scale: f32,
+        out_scores: &mut [f32],
+    ) {
+        let dim = q.len();
+        for (i, score) in out_scores.iter_mut().enumerate() {
+            let base = i * stride;
+            *score = dot_f32_avx2(q, &keys[base..base + dim]) * scale;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn axpy_strided_f32_avx2(
+        dst: &mut [f32],
+        weights: &[f32],
+        values: &[f32],
+        stride: usize,
+    ) {
+        let (d64_chunks, d_rem) = dst.as_chunks_mut::<64>();
+        for (chunk_idx, dst64) in d64_chunks.iter_mut().enumerate() {
+            let d_off = chunk_idx * 64;
+            // SAFETY: `dst64` is a 64-element `f32` array (`8 × 8` lanes).
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = unsafe {
+                let p = dst64.as_ptr();
+                (
+                    _mm256_loadu_ps(p),
+                    _mm256_loadu_ps(p.add(8)),
+                    _mm256_loadu_ps(p.add(16)),
+                    _mm256_loadu_ps(p.add(24)),
+                    _mm256_loadu_ps(p.add(32)),
+                    _mm256_loadu_ps(p.add(40)),
+                    _mm256_loadu_ps(p.add(48)),
+                    _mm256_loadu_ps(p.add(56)),
+                )
+            };
+
+            for (i, &w) in weights.iter().enumerate() {
+                let base = i * stride + d_off;
+                let v_slice = &values[base..base + 64];
+                let vw = _mm256_set1_ps(w);
+                // SAFETY: `v_slice` has length 64 (`8 × 8` lanes).
+                unsafe {
+                    let vp = v_slice.as_ptr();
+                    a0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp), a0);
+                    a1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp.add(8)), a1);
+                    a2 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp.add(16)), a2);
+                    a3 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp.add(24)), a3);
+                    a4 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp.add(32)), a4);
+                    a5 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp.add(40)), a5);
+                    a6 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp.add(48)), a6);
+                    a7 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp.add(56)), a7);
+                }
+            }
+
+            // SAFETY: `dst64` is a 64-element `f32` array (`8 × 8` lanes).
+            unsafe {
+                let p = dst64.as_mut_ptr();
+                _mm256_storeu_ps(p, a0);
+                _mm256_storeu_ps(p.add(8), a1);
+                _mm256_storeu_ps(p.add(16), a2);
+                _mm256_storeu_ps(p.add(24), a3);
+                _mm256_storeu_ps(p.add(32), a4);
+                _mm256_storeu_ps(p.add(40), a5);
+                _mm256_storeu_ps(p.add(48), a6);
+                _mm256_storeu_ps(p.add(56), a7);
+            }
+        }
+
+        if !d_rem.is_empty() {
+            let d_off = d64_chunks.len() * 64;
+            let rem_len = d_rem.len();
+            for (i, &w) in weights.iter().enumerate() {
+                let base = i * stride + d_off;
+                axpy_f32_avx2(d_rem, w, &values[base..base + rem_len]);
+            }
+        }
     }
 
     #[inline]
@@ -690,11 +992,84 @@ mod tests {
     use crate::quant::{
         Q4_0_BLOCK_BYTES, Q5_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK8_0, f32_to_f16, quantize_q4_0,
         quantize_q5_0, quantize_q8_0, vec_dot_bf16_f32, vec_dot_f16_f32, vec_dot_f32_bytes,
-        vec_dot_q4_0_q8_0, vec_dot_q5_0_q8_0, vec_dot_q8_0_q8_0,
+        vec_dot_f32_raw, vec_dot_q4_0_q8_0, vec_dot_q5_0_q8_0, vec_dot_q8_0_q8_0,
     };
 
     fn approx_eq(a: f32, b: f32, tol: f32) -> bool {
         (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn simd_f32_vector_primitives_and_strided_ops_match_scalar() {
+        for dim in [13usize, 64, 75, 128] {
+            let a: Vec<f32> = (0..dim).map(|i| ((i as f32) - 20.0) * 0.037).collect();
+            let b: Vec<f32> = (0..dim).map(|i| ((i as f32) - 31.0) * 0.029).collect();
+
+            let got_dot = dot_f32(&a, &b);
+            let ref_dot = vec_dot_f32_raw(&a, &b);
+            assert!(
+                approx_eq(got_dot, ref_dot, 1e-4),
+                "dot dim={dim}: got={got_dot} ref={ref_dot}"
+            );
+
+            let mut got_axpy = a.clone();
+            let mut ref_axpy = a.clone();
+            axpy_f32(&mut got_axpy, -0.35, &b);
+            for (d, &s) in ref_axpy.iter_mut().zip(b.iter()) {
+                *d += -0.35 * s;
+            }
+            for (&g, &r) in got_axpy.iter().zip(ref_axpy.iter()) {
+                assert!(approx_eq(g, r, 1e-5), "axpy dim={dim}: got={g} ref={r}");
+            }
+
+            let mut got_scale = a.clone();
+            let mut ref_scale = a.clone();
+            scale_f32(&mut got_scale, 0.42);
+            for d in &mut ref_scale {
+                *d *= 0.42;
+            }
+            for (&g, &r) in got_scale.iter().zip(ref_scale.iter()) {
+                assert!(approx_eq(g, r, 1e-5), "scale dim={dim}: got={g} ref={r}");
+            }
+
+            // Strided KV tile tests (simulates 2 KV heads with non-zero head offset).
+            let seq = 17usize;
+            let stride = dim * 2;
+            let kv: Vec<f32> = (0..seq * stride)
+                .map(|i| (((i * 17) % 97) as f32 - 48.0) * 0.015)
+                .collect();
+            let kv_head1 = &kv[dim..];
+            let scale = 1.0 / (dim as f32).sqrt();
+
+            let mut scores = vec![0.0f32; seq];
+            dot_strided_f32(&a, kv_head1, stride, scale, &mut scores);
+            for (t, &got_s) in scores.iter().enumerate() {
+                let ref_s = vec_dot_f32_raw(&a, &kv_head1[t * stride..t * stride + dim]) * scale;
+                assert!(
+                    approx_eq(got_s, ref_s, 1e-4),
+                    "dot_strided dim={dim} t={t}: got={got_s} ref={ref_s}"
+                );
+            }
+
+            let weights: Vec<f32> = (0..seq).map(|t| 0.02 + (t as f32) * 0.01).collect();
+            let mut got_out = vec![0.25f32; dim];
+            let mut ref_out = vec![0.25f32; dim];
+            axpy_strided_f32(&mut got_out, &weights, kv_head1, stride);
+            for (t, &w) in weights.iter().enumerate() {
+                for (d, &v) in ref_out
+                    .iter_mut()
+                    .zip(&kv_head1[t * stride..t * stride + dim])
+                {
+                    *d += w * v;
+                }
+            }
+            for (&g, &r) in got_out.iter().zip(ref_out.iter()) {
+                assert!(
+                    approx_eq(g, r, 1e-4),
+                    "axpy_strided dim={dim}: got={g} ref={r}"
+                );
+            }
+        }
     }
 
     #[test]
