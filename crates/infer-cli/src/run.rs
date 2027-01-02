@@ -154,20 +154,18 @@ pub fn run_from_bytes(bytes: &[u8], opts: &RunArgs) -> Result<(), String> {
 
     let mut rng = Rng::new(opts.seed);
     let prefill_start = Instant::now();
-    let mut next_token_opt = None;
-    {
-        let mut logits = &[][..];
-        for (pos, &tok) in prompt_tokens.iter().enumerate() {
-            logits = model
-                .forward_token(tok, pos)
-                .map_err(|e| format!("prefill failed at pos {pos}: {e:?}"))?;
-        }
+    let next_token_opt = {
+        let logits = model
+            .forward_tokens(&prompt_tokens, 0)
+            .map_err(|e| format!("prefill failed: {e:?}"))?;
         if gen_limit > 0 {
             let tok = sample_token(logits, opts.sampler, &mut rng)
                 .map_err(|e| format!("sampling failed: {e:?}"))?;
-            next_token_opt = Some(tok);
+            Some(tok)
+        } else {
+            None
         }
-    }
+    };
     let prefill_dur = prefill_start.elapsed();
 
     let mut generated = Vec::with_capacity(gen_limit);

@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod k_quants;
 pub mod kv_cache;
 pub mod model;

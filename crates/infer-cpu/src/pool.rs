@@ -1,8 +1,4 @@
-//! Persistent, zero-allocation work-stealing thread pool for CPU matvecs.
-//!
-//! Spawns worker threads once per [`ThreadPool`] (instead of per matvec), wakes
-//! via spin-then-park atomics, and distributes row tiles dynamically so fast
-//! P-cores naturally absorb more work than E-cores.
+//! Persistent, zero-allocation work-stealing thread pool for CPU matvecs and batched prefill.
 
 use core::cell::UnsafeCell;
 use core::fmt;
@@ -11,32 +7,32 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
-/// Minimum multiply-add work (`rows * cols`) before waking worker threads.
+/// Minimum multiply-add work (`rows * cols * stride`) before waking worker threads.
 const PARALLEL_WORK_THRESHOLD: usize = 32_768;
 /// Minimum output rows required to split across threads.
 const PARALLEL_MIN_ROWS: usize = 32;
-/// Spin iterations before a worker parks on the condvar (keeps back-to-back
-/// matvecs at ~1 us wakeup while idling at 0% CPU between prompts).
+/// Spin iterations before a worker parks on the condvar.
 const WORKER_SPIN_ITERS: usize = 4_096;
 
-/// Default worker thread count capped for memory-bandwidth-bound decode.
+/// Default worker thread count tuned for dual-channel DDR5 decode/prefill.
 pub fn default_threads() -> usize {
     thread::available_parallelism()
         .map(NonZeroUsize::get)
         .unwrap_or(1)
-        .min(8)
+        .min(12)
 }
 
 #[derive(Clone, Copy)]
 struct Job {
-    call: unsafe fn(*const (), usize, *mut f32, usize),
+    call: unsafe fn(*const (), usize, *mut f32, usize, usize),
     closure: *const (),
     out_ptr: *mut f32,
     total_rows: usize,
+    stride: usize,
     tile_rows: usize,
 }
 
-fn noop_call(_: *const (), _: usize, _: *mut f32, _: usize) {}
+fn noop_call(_: *const (), _: usize, _: *mut f32, _: usize, _: usize) {}
 
 impl Job {
     const EMPTY: Self = Self {
@@ -44,6 +40,7 @@ impl Job {
         closure: core::ptr::null(),
         out_ptr: core::ptr::null_mut(),
         total_rows: 0,
+        stride: 1,
         tile_rows: 1,
     };
 }
@@ -146,19 +143,30 @@ impl ThreadPool {
         self.num_threads
     }
 
-    /// Runs `f(start_row, out_chunk)` over disjoint contiguous slices of `out`.
-    ///
-    /// Taking `&mut self` statically guarantees only one dispatch is active at a time.
-    #[allow(unsafe_code)]
+    /// Runs `f(start_row, out_chunk)` over disjoint contiguous slices of `out` (`stride = 1`).
     pub fn parallel_for_chunks<F>(&mut self, out: &mut [f32], cols: usize, f: F)
     where
         F: Fn(usize, &mut [f32]) + Sync,
     {
-        let rows = out.len();
-        if self.workers.is_empty()
-            || rows < PARALLEL_MIN_ROWS
-            || rows.saturating_mul(cols) < PARALLEL_WORK_THRESHOLD
-        {
+        self.parallel_for_strided(out, 1, cols, f);
+    }
+
+    /// Runs `f(start_row, out_chunk)` over disjoint row blocks where each row has `stride` `f32`s.
+    ///
+    /// Taking `&mut self` statically guarantees only one dispatch is active at a time.
+    #[allow(unsafe_code)]
+    pub fn parallel_for_strided<F>(&mut self, out: &mut [f32], stride: usize, cols: usize, f: F)
+    where
+        F: Fn(usize, &mut [f32]) + Sync,
+    {
+        assert!(
+            stride > 0 && out.len().is_multiple_of(stride),
+            "out length ({}) must be a multiple of non-zero stride ({stride})",
+            out.len()
+        );
+        let rows = out.len() / stride;
+        let work = rows.saturating_mul(cols).saturating_mul(stride);
+        if self.workers.is_empty() || rows < PARALLEL_MIN_ROWS || work < PARALLEL_WORK_THRESHOLD {
             f(0, out);
             return;
         }
@@ -170,13 +178,16 @@ impl ThreadPool {
             closure: *const (),
             start_row: usize,
             out_ptr: *mut f32,
-            len: usize,
+            row_len: usize,
+            stride: usize,
         ) {
             // SAFETY: `closure` points to a live `F` on the caller stack for the
-            // duration of the dispatch, and `[start_row..start_row + len)` was
+            // duration of the dispatch, and `[start_row..start_row + row_len)` was
             // exclusively claimed via `next_row.fetch_add`.
             let f_ref = unsafe { &*closure.cast::<F>() };
-            let chunk = unsafe { core::slice::from_raw_parts_mut(out_ptr.add(start_row), len) };
+            let chunk = unsafe {
+                core::slice::from_raw_parts_mut(out_ptr.add(start_row * stride), row_len * stride)
+            };
             f_ref(start_row, chunk);
         }
 
@@ -185,6 +196,7 @@ impl ThreadPool {
             closure: (&raw const f).cast::<()>(),
             out_ptr: out.as_mut_ptr(),
             total_rows: rows,
+            stride,
             tile_rows,
         };
 
@@ -307,7 +319,7 @@ fn run_tiles(shared: &PoolShared, job: Job) {
         // SAFETY: Each `fetch_add` yields a strictly disjoint `[start..start + len)`
         // interval within `0..job.total_rows`.
         unsafe {
-            (job.call)(job.closure, start, job.out_ptr, len);
+            (job.call)(job.closure, start, job.out_ptr, len, job.stride);
         }
     }
 }
@@ -333,14 +345,23 @@ mod tests {
     }
 
     #[test]
-    fn single_thread_pool_runs_inline() {
-        let mut pool = ThreadPool::new(1);
-        let mut out = vec![0.0f32; 64];
-        pool.parallel_for_chunks(&mut out, 1024, |start, chunk| {
-            for (i, slot) in chunk.iter_mut().enumerate() {
-                *slot = (start + i) as f32;
+    fn strided_pool_partitions_whole_rows() {
+        let mut pool = ThreadPool::new(4);
+        let rows = 130usize;
+        let stride = 7usize;
+        let mut out = vec![0.0f32; rows * stride];
+        pool.parallel_for_strided(&mut out, stride, 256, |start_row, chunk| {
+            for (local_r, row_slice) in chunk.chunks_exact_mut(stride).enumerate() {
+                let r = start_row + local_r;
+                for (b, slot) in row_slice.iter_mut().enumerate() {
+                    *slot = (r * 10 + b) as f32;
+                }
             }
         });
-        assert_eq!(out[63], 63.0);
+        for r in 0..rows {
+            for b in 0..stride {
+                assert_eq!(out[r * stride + b], (r * 10 + b) as f32);
+            }
+        }
     }
 }

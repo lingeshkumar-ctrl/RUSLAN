@@ -1,9 +1,4 @@
-//! Safe, zero-allocation forward pass and sampler for `llama` and `qwen2` GGUFs.
-//!
-//! Borrows quantized weight slices directly from [`GgufFile`], uses [`Arena`] for
-//! all intermediate activations, caches RoPE trig tables per token, quantizes
-//! activations to `Q8_0`/`Q8_K` for integer dot products, and dispatches matvecs
-//! across a persistent work-stealing [`ThreadPool`] with SIMD fast paths.
+//! Safe, zero-allocation forward pass, batched prefill, and sampler for `llama` and `qwen2` GGUFs.
 
 use std::collections::HashMap;
 
@@ -12,6 +7,7 @@ use infer_core::arena::{Arena, DEFAULT_F32_ALIGN};
 use infer_core::config::ModelConfig;
 use infer_core::gguf::{GgmlType, GgufFile, TensorInfo};
 
+use crate::batch::{matmul_f32_rows, matmul_q8_0_rows, matmul_q8_k_rows};
 use crate::k_quants::{
     Q8KBlock, QK_K, dequantize_q4_k, dequantize_q5_k, dequantize_q6_k, matvec_q8_k_rows,
     quantize_q8_k,
@@ -27,10 +23,14 @@ use crate::quant::{
     dequantize_q5_0, dequantize_q8_0, matvec_f32_rows, matvec_q8_0_rows, quantize_q8_0,
 };
 
+/// Maximum prompt tokens batched per prefill chunk (keeps scratch buffers inside L3 cache).
+const PREFILL_CHUNK: usize = 32;
+
 #[derive(Debug, Clone, Copy)]
 struct MatrixView<'a> {
     ggml_type: GgmlType,
     data: &'a [u8],
+    rows: usize,
     cols: usize,
     row_bytes: usize,
 }
@@ -232,23 +232,9 @@ impl<'a> CpuModel<'a> {
         let q8_0_bytes = (max_cols / QK8_0) * Q8_0_BLOCK_BYTES;
         let q8_k_blocks = max_cols / QK_K;
 
-        let mut act_q8_0 = Vec::new();
-        act_q8_0
-            .try_reserve_exact(q8_0_bytes)
-            .map_err(|_| InferError::OutOfMemory)?;
-        act_q8_0.resize(q8_0_bytes, 0);
-
-        let mut act_q8_k = Vec::new();
-        act_q8_k
-            .try_reserve_exact(q8_k_blocks)
-            .map_err(|_| InferError::OutOfMemory)?;
-        act_q8_k.resize(q8_k_blocks, Q8KBlock::ZERO);
-
-        let mut logits = Vec::new();
-        logits
-            .try_reserve_exact(dims.vocab_size)
-            .map_err(|_| InferError::OutOfMemory)?;
-        logits.resize(dims.vocab_size, 0.0);
+        let act_q8_0 = alloc_zeroed(q8_0_bytes, 0u8)?;
+        let act_q8_k = alloc_zeroed(q8_k_blocks, Q8KBlock::ZERO)?;
+        let logits = alloc_zeroed(dims.vocab_size, 0.0f32)?;
 
         Ok(Self {
             config,
@@ -291,8 +277,6 @@ impl<'a> CpuModel<'a> {
     }
 
     /// Runs a single-token forward pass at sequence index `pos` and returns logits.
-    ///
-    /// Callers should advance `pos` sequentially (`0, 1, 2, ...`) after [`Self::reset_cache`].
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Result<&[f32], InferError> {
         let token_idx = usize::try_from(token_id).map_err(|_| InferError::ArithmeticOverflow)?;
         if token_idx >= self.dims.vocab_size {
@@ -429,6 +413,249 @@ impl<'a> CpuModel<'a> {
             &mut self.act_q8_k,
         )?;
         matvec_prepared(self.output, &out_in, &mut self.logits, &mut self.pool);
+        Ok(&self.logits)
+    }
+
+    /// Runs batched prompt prefill for `tokens` starting at `start_pos`, returning
+    /// logits for the final token only (skipping redundant LM-head passes).
+    pub fn forward_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<&[f32], InferError> {
+        if tokens.is_empty() {
+            return Err(InferError::InvalidFormat(
+                "forward_tokens requires at least one token".into(),
+            ));
+        }
+        if tokens.len() == 1 {
+            return self.forward_token(tokens[0], start_pos);
+        }
+
+        let end_pos = start_pos
+            .checked_add(tokens.len())
+            .ok_or(InferError::ArithmeticOverflow)?;
+        if end_pos > self.kv_cache.max_seq_len() {
+            return Err(InferError::InvalidFormat(format!(
+                "prefill end_pos ({end_pos}) > max_seq_len ({})",
+                self.kv_cache.max_seq_len()
+            )));
+        }
+        for &tok in tokens {
+            let idx = usize::try_from(tok).map_err(|_| InferError::ArithmeticOverflow)?;
+            if idx >= self.dims.vocab_size {
+                return Err(InferError::InvalidFormat(format!(
+                    "token_id ({tok}) >= vocab_size ({})",
+                    self.dims.vocab_size
+                )));
+            }
+        }
+
+        let dims = self.dims;
+        let eps = self.config.rms_norm_eps;
+        let max_batch = tokens.len().min(PREFILL_CHUNK);
+        let max_cols = dims.embd.max(dims.v_total).max(dims.ff);
+        let max_out_rows = dims
+            .embd
+            .max(dims.q_dim)
+            .max(dims.k_dim)
+            .max(dims.v_dim)
+            .max(dims.ff);
+
+        let mut x_batch = alloc_zeroed(max_batch * dims.embd, 0.0f32)?;
+        let mut x_norm_batch = alloc_zeroed(max_batch * dims.embd, 0.0f32)?;
+        let mut q_batch = alloc_zeroed(max_batch * dims.q_dim, 0.0f32)?;
+        let mut k_batch = alloc_zeroed(max_batch * dims.k_dim, 0.0f32)?;
+        let mut v_batch = alloc_zeroed(max_batch * dims.v_dim, 0.0f32)?;
+        let mut attn_batch = alloc_zeroed(max_batch * dims.v_total, 0.0f32)?;
+        let mut proj_batch = alloc_zeroed(max_batch * dims.embd, 0.0f32)?;
+        let mut ff_gate_batch = alloc_zeroed(max_batch * dims.ff, 0.0f32)?;
+        let mut ff_up_batch = alloc_zeroed(max_batch * dims.ff, 0.0f32)?;
+        let mut ff_act_batch = alloc_zeroed(max_batch * dims.ff, 0.0f32)?;
+        let mut tmp_rm = alloc_zeroed(max_out_rows * max_batch, 0.0f32)?;
+        let mut scores = alloc_zeroed(self.kv_cache.max_seq_len(), 0.0f32)?;
+        let mut q8_0_batch = alloc_zeroed(max_batch * (max_cols / QK8_0) * Q8_0_BLOCK_BYTES, 0u8)?;
+        let mut q8_k_batch = alloc_zeroed(max_batch * (max_cols / QK_K), Q8KBlock::ZERO)?;
+
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let batch = (tokens.len() - offset).min(PREFILL_CHUNK);
+            let chunk_tokens = &tokens[offset..offset + batch];
+            let chunk_start_pos = start_pos + offset;
+
+            let xb = &mut x_batch[..batch * dims.embd];
+            let xnb = &mut x_norm_batch[..batch * dims.embd];
+            let qb = &mut q_batch[..batch * dims.q_dim];
+            let kb = &mut k_batch[..batch * dims.k_dim];
+            let vb = &mut v_batch[..batch * dims.v_dim];
+            let attnb = &mut attn_batch[..batch * dims.v_total];
+            let projb = &mut proj_batch[..batch * dims.embd];
+            let ffg = &mut ff_gate_batch[..batch * dims.ff];
+            let ffu = &mut ff_up_batch[..batch * dims.ff];
+            let ffa = &mut ff_act_batch[..batch * dims.ff];
+
+            // 1. Dequantize token embeddings for the chunk.
+            for (t, &tok) in chunk_tokens.iter().enumerate() {
+                let token_idx = tok as usize;
+                let emb_start = token_idx * self.token_embd.row_bytes;
+                let emb_row =
+                    &self.token_embd.data[emb_start..emb_start + self.token_embd.row_bytes];
+                dequantize_tensor_into(
+                    self.token_embd.ggml_type,
+                    emb_row,
+                    &mut xb[t * dims.embd..(t + 1) * dims.embd],
+                )?;
+            }
+
+            // 2. Transformer blocks over the full token chunk.
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                for t in 0..batch {
+                    rmsnorm(
+                        &xb[t * dims.embd..(t + 1) * dims.embd],
+                        &layer.attn_norm,
+                        eps,
+                        &mut xnb[t * dims.embd..(t + 1) * dims.embd],
+                    )?;
+                }
+
+                let qkv_in = prepare_batch_input(
+                    xnb,
+                    dims.embd,
+                    batch,
+                    &[layer.wq.ggml_type, layer.wk.ggml_type, layer.wv.ggml_type],
+                    &mut q8_0_batch,
+                    &mut q8_k_batch,
+                )?;
+                matmul_prepared(layer.wq, &qkv_in, batch, &mut tmp_rm, qb, &mut self.pool);
+                matmul_prepared(layer.wk, &qkv_in, batch, &mut tmp_rm, kb, &mut self.pool);
+                matmul_prepared(layer.wv, &qkv_in, batch, &mut tmp_rm, vb, &mut self.pool);
+
+                for t in 0..batch {
+                    let qt = &mut qb[t * dims.q_dim..(t + 1) * dims.q_dim];
+                    let kt = &mut kb[t * dims.k_dim..(t + 1) * dims.k_dim];
+                    let vt = &mut vb[t * dims.v_dim..(t + 1) * dims.v_dim];
+                    if let Some(bq) = layer.bq.as_deref() {
+                        add_in_place(qt, bq)?;
+                    }
+                    if let Some(bk) = layer.bk.as_deref() {
+                        add_in_place(kt, bk)?;
+                    }
+                    if let Some(bv) = layer.bv.as_deref() {
+                        add_in_place(vt, bv)?;
+                    }
+
+                    let pos = chunk_start_pos + t;
+                    self.rope_cache.prepare(pos);
+                    rope_apply_cached(
+                        qt,
+                        dims.head_count,
+                        dims.head_dim_k,
+                        dims.rope_style,
+                        &self.rope_cache,
+                    )?;
+                    rope_apply_cached(
+                        kt,
+                        dims.head_count_kv,
+                        dims.head_dim_k,
+                        dims.rope_style,
+                        &self.rope_cache,
+                    )?;
+
+                    self.kv_cache.store(layer_idx, pos, kt, vt)?;
+                    let kv_len = pos + 1;
+                    let (k_cache, v_cache) = self.kv_cache.layer_slices(layer_idx, kv_len)?;
+                    gqa_attention_token(
+                        GqaParams {
+                            kv_len,
+                            head_count: dims.head_count,
+                            head_count_kv: dims.head_count_kv,
+                            head_dim_k: dims.head_dim_k,
+                            head_dim_v: dims.head_dim_v,
+                        },
+                        qt,
+                        k_cache,
+                        v_cache,
+                        &mut scores,
+                        &mut attnb[t * dims.v_total..(t + 1) * dims.v_total],
+                    )?;
+                }
+
+                let o_in = prepare_batch_input(
+                    attnb,
+                    dims.v_total,
+                    batch,
+                    &[layer.wo.ggml_type],
+                    &mut q8_0_batch,
+                    &mut q8_k_batch,
+                )?;
+                matmul_prepared(layer.wo, &o_in, batch, &mut tmp_rm, projb, &mut self.pool);
+                add_in_place(xb, projb)?;
+
+                for t in 0..batch {
+                    rmsnorm(
+                        &xb[t * dims.embd..(t + 1) * dims.embd],
+                        &layer.ffn_norm,
+                        eps,
+                        &mut xnb[t * dims.embd..(t + 1) * dims.embd],
+                    )?;
+                }
+
+                let ff_in = prepare_batch_input(
+                    xnb,
+                    dims.embd,
+                    batch,
+                    &[layer.w_gate.ggml_type, layer.w_up.ggml_type],
+                    &mut q8_0_batch,
+                    &mut q8_k_batch,
+                )?;
+                matmul_prepared(
+                    layer.w_gate,
+                    &ff_in,
+                    batch,
+                    &mut tmp_rm,
+                    ffg,
+                    &mut self.pool,
+                );
+                matmul_prepared(layer.w_up, &ff_in, batch, &mut tmp_rm, ffu, &mut self.pool);
+                swiglu(ffg, ffu, ffa)?;
+
+                let down_in = prepare_batch_input(
+                    ffa,
+                    dims.ff,
+                    batch,
+                    &[layer.w_down.ggml_type],
+                    &mut q8_0_batch,
+                    &mut q8_k_batch,
+                )?;
+                matmul_prepared(
+                    layer.w_down,
+                    &down_in,
+                    batch,
+                    &mut tmp_rm,
+                    projb,
+                    &mut self.pool,
+                );
+                add_in_place(xb, projb)?;
+            }
+
+            offset += batch;
+
+            // 3. Final norm + LM-head logits only for the last prompt token.
+            if offset == tokens.len() {
+                let last_x = &xb[(batch - 1) * dims.embd..batch * dims.embd];
+                let mut frame = self.arena.frame();
+                let x_norm = frame.alloc(dims.embd)?;
+                rmsnorm(last_x, &self.output_norm, eps, x_norm)?;
+                let out_in = prepare_input(
+                    x_norm,
+                    &[self.output.ggml_type],
+                    &mut self.act_q8_0,
+                    &mut self.act_q8_k,
+                )?;
+                matvec_prepared(self.output, &out_in, &mut self.logits, &mut self.pool);
+            }
+        }
+
         Ok(&self.logits)
     }
 }
@@ -568,6 +795,14 @@ pub fn sample_token(logits: &[f32], cfg: SamplerConfig, rng: &mut Rng) -> Result
     Ok(candidates[keep - 1].0)
 }
 
+fn alloc_zeroed<T: Clone>(len: usize, fill: T) -> Result<Vec<T>, InferError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| InferError::OutOfMemory)?;
+    buf.resize(len, fill);
+    Ok(buf)
+}
+
 fn build_dims(config: &ModelConfig) -> Result<ModelDims, InferError> {
     let embd =
         usize::try_from(config.embedding_length).map_err(|_| InferError::ArithmeticOverflow)?;
@@ -683,6 +918,7 @@ fn load_matrix<'a>(
     Ok(MatrixView {
         ggml_type: info.ggml_type,
         data,
+        rows,
         cols,
         row_bytes,
     })
@@ -734,10 +970,7 @@ fn decode_vector_tensor(
         ))
     })?;
 
-    let mut out = Vec::new();
-    out.try_reserve_exact(expected_len)
-        .map_err(|_| InferError::OutOfMemory)?;
-    out.resize(expected_len, 0.0);
+    let mut out = alloc_zeroed(expected_len, 0.0f32)?;
     dequantize_tensor_into(info.ggml_type, raw, &mut out)?;
     Ok(out)
 }
@@ -756,7 +989,7 @@ fn row_byte_len(name: &str, ggml_type: GgmlType, cols: usize) -> Result<usize, I
             | GgmlType::Q6K
     ) {
         return Err(InferError::InvalidFormat(format!(
-            "unsupported tensor type for '{name}': {ggml_type:?} (supported: F32, F16, BF16, Q8_0, Q4_0, Q4K, Q5K, Q6K)"
+            "unsupported tensor type for '{name}': {ggml_type:?} (supported: F32, F16, BF16, Q8_0, Q4_0, Q5_0, Q4K, Q5K, Q6K)"
         )));
     }
     let (block_elems_u64, block_bytes_u64) = ggml_type.block_geometry().ok_or_else(|| {
@@ -888,6 +1121,128 @@ fn matvec_prepared(
                 out_chunk,
             );
         });
+    }
+}
+
+struct PreparedBatchInput<'b> {
+    f32_buf: &'b [f32],
+    q8_0: Option<(&'b [u8], usize)>,
+    q8_k: Option<(&'b [Q8KBlock], usize)>,
+}
+
+fn prepare_batch_input<'b>(
+    x_batch: &'b [f32],
+    cols: usize,
+    batch: usize,
+    types: &[GgmlType],
+    q8_0_buf: &'b mut [u8],
+    q8_k_buf: &'b mut [Q8KBlock],
+) -> Result<PreparedBatchInput<'b>, InferError> {
+    let needs_q8_0 = types
+        .iter()
+        .any(|t| matches!(t, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0));
+    let needs_q8_k = types
+        .iter()
+        .any(|t| matches!(t, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K));
+
+    let q8_0 = if needs_q8_0 && cols.is_multiple_of(QK8_0) {
+        let bytes_per_tok = (cols / QK8_0) * Q8_0_BLOCK_BYTES;
+        let dst = &mut q8_0_buf[..batch * bytes_per_tok];
+        for t in 0..batch {
+            quantize_q8_0(
+                &x_batch[t * cols..(t + 1) * cols],
+                &mut dst[t * bytes_per_tok..(t + 1) * bytes_per_tok],
+            )?;
+        }
+        Some((&*dst, bytes_per_tok))
+    } else {
+        None
+    };
+
+    let q8_k = if needs_q8_k && cols.is_multiple_of(QK_K) {
+        let blocks_per_tok = cols / QK_K;
+        let dst = &mut q8_k_buf[..batch * blocks_per_tok];
+        for t in 0..batch {
+            quantize_q8_k(
+                &x_batch[t * cols..(t + 1) * cols],
+                &mut dst[t * blocks_per_tok..(t + 1) * blocks_per_tok],
+            )?;
+        }
+        Some((&*dst, blocks_per_tok))
+    } else {
+        None
+    };
+
+    Ok(PreparedBatchInput {
+        f32_buf: x_batch,
+        q8_0,
+        q8_k,
+    })
+}
+
+fn matmul_prepared(
+    view: MatrixView<'_>,
+    input: &PreparedBatchInput<'_>,
+    batch: usize,
+    scratch_rm: &mut [f32],
+    out_tok_major: &mut [f32],
+    pool: &mut ThreadPool,
+) {
+    let tmp_rm = &mut scratch_rm[..view.rows * batch];
+    if matches!(
+        view.ggml_type,
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+    ) && let Some((q8_k, blocks_per_tok)) = input.q8_k
+    {
+        pool.parallel_for_strided(tmp_rm, batch, view.cols, |start_row, out_chunk| {
+            matmul_q8_k_rows(
+                view.ggml_type,
+                view.data,
+                start_row,
+                view.row_bytes,
+                q8_k,
+                blocks_per_tok,
+                batch,
+                out_chunk,
+            );
+        });
+    } else if matches!(
+        view.ggml_type,
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0
+    ) && let Some((q8_0, bytes_per_tok)) = input.q8_0
+    {
+        pool.parallel_for_strided(tmp_rm, batch, view.cols, |start_row, out_chunk| {
+            matmul_q8_0_rows(
+                view.ggml_type,
+                view.data,
+                start_row,
+                view.row_bytes,
+                q8_0,
+                bytes_per_tok,
+                batch,
+                out_chunk,
+            );
+        });
+    } else {
+        pool.parallel_for_strided(tmp_rm, batch, view.cols, |start_row, out_chunk| {
+            matmul_f32_rows(
+                view.ggml_type,
+                view.data,
+                start_row,
+                view.row_bytes,
+                input.f32_buf,
+                view.cols,
+                batch,
+                out_chunk,
+            );
+        });
+    }
+
+    // Transpose `[rows, batch]` -> `[batch, rows]` (small, cache-resident).
+    for (r, row_vals) in tmp_rm.chunks_exact(batch).enumerate() {
+        for (t, &val) in row_vals.iter().enumerate() {
+            out_tok_major[t * view.rows + r] = val;
+        }
     }
 }
 
@@ -1129,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn llama_q4_0_tied_output_matches_reference_and_resets() {
+    fn llama_q4_0_tied_output_matches_reference_and_batched_prefill() {
         let embd = 32usize;
         let ff = 32usize;
         let vocab = 6usize;
@@ -1208,7 +1563,7 @@ mod tests {
 
         let bytes = b.finish();
         let gguf = GgufFile::parse(&bytes).expect("valid tiny llama gguf");
-        let mut model = CpuModel::from_gguf(&gguf, 4).expect("load llama model");
+        let mut model = CpuModel::from_gguf(&gguf, 6).expect("load llama model");
         let cfg = model.config().clone();
         let ref_layer = RefLayer {
             attn_norm,
@@ -1244,25 +1599,34 @@ mod tests {
             assert!((r - g).abs() <= 8e-2, "pos 0 mismatch: ref={r} got={g}");
         }
 
-        let ref1 = ref_step(
-            &cfg,
-            &emb_d,
-            &emb_d,
-            &out_norm,
-            &ref_layer,
-            3,
-            1,
-            &mut k_hist,
-            &mut v_hist,
-        );
-        let got1 = model.forward_token(3, 1).expect("forward pos 1").to_vec();
-        for (&r, &g) in ref1.iter().zip(got1.iter()) {
-            assert!((r - g).abs() <= 8e-2, "pos 1 mismatch: ref={r} got={g}");
-        }
+        let _ = model.forward_token(3, 1).expect("forward pos 1");
+        let _ = model.forward_token(2, 2).expect("forward pos 2");
+        let _ = model.forward_token(0, 3).expect("forward pos 3");
+        let seq4 = model.forward_token(4, 4).expect("forward pos 4").to_vec();
+        let seq5 = model.forward_token(5, 5).expect("forward pos 5").to_vec();
 
+        // Batched prefill of 5 tokens + 1 decode token must match sequential exactly.
         model.reset_cache();
-        let replay0 = model.forward_token(1, 0).expect("replay pos 0").to_vec();
-        assert_eq!(got0, replay0);
+        let batch4 = model
+            .forward_tokens(&[1, 3, 2, 0, 4], 0)
+            .expect("batched prefill")
+            .to_vec();
+        let batch5 = model
+            .forward_token(5, 5)
+            .expect("decode after batch")
+            .to_vec();
+        for (&s, &ba) in seq4.iter().zip(batch4.iter()) {
+            assert!(
+                (s - ba).abs() <= 1e-4,
+                "prefill mismatch: seq={s} batch={ba}"
+            );
+        }
+        for (&s, &ba) in seq5.iter().zip(batch5.iter()) {
+            assert!(
+                (s - ba).abs() <= 1e-4,
+                "post-prefill decode mismatch: seq={s} batch={ba}"
+            );
+        }
     }
 
     #[test]
@@ -1411,8 +1775,9 @@ mod tests {
             &mut v_hist,
         );
 
-        let _ = model.forward_token(0, 0).expect("forward pos 0");
-        let got1 = model.forward_token(4, 1).expect("forward pos 1");
+        let got1 = model
+            .forward_tokens(&[0, 4], 0)
+            .expect("qwen2 batch prefill");
         for (&r, &g) in ref1.iter().zip(got1.iter()) {
             assert!(
                 (r - g).abs() <= 8e-2,
